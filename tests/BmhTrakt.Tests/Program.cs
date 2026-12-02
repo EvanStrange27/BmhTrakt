@@ -1,0 +1,238 @@
+using System.Net;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using BmhTrakt;
+
+var checks = 0;
+var now = DateTimeOffset.Parse("2026-12-01T00:00:00Z");
+var first = Episode(1, 1, 1);
+var three = Episode(3, 1, 3);
+var four = Episode(4, 1, 4);
+var five = Episode(5, 1, 5) with { EpisodeType = "season_finale" };
+var six = Episode(6, 2, 1);
+var future = Episode(7, 2, 2) with { Aired = now.AddDays(1) };
+var catalog = new ShowCatalog(true, [first, three, four, five, six, future]);
+var catalogs = new Dictionary<int, ShowCatalog> { { 100, catalog } };
+var movie = new Media(Kind.Movie, 11, "Film", 2026, Imdb: "tt1234567");
+var season = SyncRules.SeasonInvitation(five)!;
+
+Check(RecentCaption.Parse(["18:10/35:00", "示例剧甲 第一季 第1集"], 50) is
+    { Season: 1, Episode: 1, Title: "示例剧甲", Progress: > 50 }, "Chinese season, precise playback time");
+Check(RecentCaption.Parse(["19:58/20:00", "示例剧乙 第9集 示例集名"], 99) is
+    { Season: null, Episode: 9, Title: "示例剧乙" }, "episode with no visible season");
+Check(RecentCaption.Parse(["Film（2026）", "17:00/20:00"], 84) is
+    { Year: 2026, Episode: null, Progress: 85 }, "movie year and exact completion");
+Check(RecentCaption.Parse(["Film", "00:00/00:00"], 22)?.Progress == 22, "fallback to accessible percentage");
+Check(SyncRules.Threshold(movie, null, now) == 85, "movie threshold");
+Check(SyncRules.Threshold(three, catalog, now) == 85, "normal episode threshold");
+Check(SyncRules.Threshold(five, catalog, now) == 70, "season finale threshold");
+Check(SyncRules.Threshold(six, catalog, now) == 70, "latest aired episode threshold excludes future episodes");
+Check(SyncRules.Threshold(future with { EpisodeType = "series_finale" }, catalog, now) == 70, "series finale threshold");
+Check(SyncRules.SeasonInvitation(six) is null && season is { Kind: Kind.Season, Season: 1, Id: 201 },
+    "only real finales create exact season targets");
+Check(SyncRules.DoubanStars(1) == 1 && SyncRules.DoubanStars(2) == 1 &&
+    SyncRules.DoubanStars(9) == 5 && SyncRules.DoubanStars(10) == 5, "Douban rounding");
+Check(RatingSites.For(Kind.Movie).SequenceEqual([RatingSite.Imdb, RatingSite.Douban]) &&
+    RatingSites.For(Kind.Episode).SequenceEqual([RatingSite.Trakt, RatingSite.Imdb]) &&
+    RatingSites.For(Kind.Season).SequenceEqual([RatingSite.Trakt, RatingSite.Douban]), "one score fans out to the correct kinds");
+Check(Enumerable.Range(1, 10).All(score => RatingSite.Imdb.Stars(score) == score &&
+    RatingSite.Trakt.Stars(score) == score && RatingSite.Douban.Stars(score) == (score + 1) / 2), "all ten shared scores");
+Check(RatingSite.Douban.Subject("https://movie.douban.com/subject/123/?from=search") == "https://movie.douban.com/subject/123/" &&
+    RatingSite.Douban.Subject("https://movie.douban.com:9000/subject/123/") == null &&
+    RatingSite.Imdb.Subject("https://www.imdb.com.example/title/tt1234567/") == null &&
+    RatingSite.Imdb.Subject("https://www.imdb.com/title/tt1234567/episodes/") == null, "exact official subject URLs only");
+Check(!Compare(movie, 84.99).Single().Watched && Compare(movie, 85).Single().Watched, "85 boundary");
+Check(!Compare(five, 69.99).Single().Watched && Compare(five, 70).Single().Watched, "70 boundary");
+
+var jump = SyncRules.Compare([new(three, 42)], [new(six, 18), new(three, 42)], catalogs, now);
+Check(jump.Where(item => item.Watched).Select(item => item.Media.Id).Order().SequenceEqual([3, 4, 5]), "cross-season jump includes prior endpoint");
+Check(jump.Single(item => item.Media.Id == 6) is { Watched: false, Progress: 18 }, "new endpoint uses its progress");
+Check(SyncRules.Compare([new(three, 42)], [new(four, 18)], catalogs, now).Count == 1, "adjacent episodes use observed progress");
+Check(SyncRules.Compare([new(six, 30)], [new(three, 18)], catalogs, now).All(item => !item.Watched), "rewinding infers nothing");
+
+var (firstFailure, firstNotice, _) = new SyncIncident().Observe(SyncHealth.TransferFailure);
+var (held, skippedNotice, _) = firstFailure.Observe(SyncHealth.Unknown);
+var (secondFailure, secondNotice, _) = held.Observe(SyncHealth.TransferFailure);
+Check(!firstNotice && !skippedNotice && secondNotice, "transient and deferred rounds do not alert until two failures");
+var sentIncident = secondFailure with { Notified = true };
+Check(!sentIncident.Observe(SyncHealth.TransferFailure).ShowIssue, "a reported issue does not keep notifying");
+var (cleared, _, recovered) = sentIncident.Observe(SyncHealth.Healthy);
+Check(recovered && !cleared.Observe(SyncHealth.Healthy).ShowRecovery, "recovery is reported once");
+Check(new SyncIncident().Observe(SyncHealth.AuthorizationRequired).ShowIssue, "missing authorization needs immediate attention");
+
+var monitor = new System.Drawing.Rectangle(0, 0, 1920, 1080);
+var secondMonitor = new System.Drawing.Rectangle(-2560, 0, 2560, 1440);
+Check(AutoBlackScreen.CoversAllDisplays([monitor, secondMonitor], [secondMonitor, monitor]),
+    "AutoBlack confirms darkness when its covers match all physical displays");
+Check(!AutoBlackScreen.CoversAllDisplays([monitor, secondMonitor], [monitor]) &&
+    !AutoBlackScreen.CoversAllDisplays([], []), "partial or unknown monitor coverage cannot open BaoMiHua");
+Check(RecentReader.AutoBlackWait(AutoBlackState.Black) is null &&
+    RecentReader.AutoBlackWait(AutoBlackState.Bright) is not null &&
+    RecentReader.AutoBlackWait(AutoBlackState.Unavailable) is not null, "automatic recovery requires a confirmed AutoBlack blackout");
+
+var database = Path.GetTempFileName();
+var unlinkedEpisode = new RecentItem("Pending show", null, 1, 2, 45);
+var unlinkedMovie = new RecentItem("Pending film", 2026, null, null, 90);
+try
+{
+    using (var store = new LocalStore(database))
+    {
+        var matches = new PendingMatches(store);
+        matches.Observe([unlinkedEpisode, unlinkedMovie], [unlinkedEpisode, unlinkedMovie]);
+        var newMatches = matches.Read().Where(match => !match.Notified).ToArray();
+        Check(newMatches.Length == 2, "a single round can collect multiple new notification targets");
+        matches.MarkNotified(newMatches);
+        matches.Observe([unlinkedEpisode], [unlinkedEpisode with { Progress = 53 }]);
+        Check(matches.Read().All(match => match.Notified) &&
+            matches.Read().Single(match => match.Item.IsEpisode).Item.Progress == 53, "progress updates preserve notice deduplication");
+        store.SetAccount("one");
+        store.SaveRound([new(three, 42)], [], now);
+        Check(store.Queue().Count == 0 && store.ReadDrafts().Count == 0, "baseline has no writes or prompts");
+        var deferred = new ObservedRound(now.AddMinutes(5), [new("Show", null, 2, 1, 18)]);
+        store.SetJson("unprocessed", new[] { new ObservedRound(now, []), deferred });
+        store.SaveRound([new(six, 18)], jump, now, [deferred]);
+        Check(store.GetJson<ObservedRound[]>("unprocessed") is [{ At: var observed }] && observed == deferred.At,
+            "a successful round removes only the processed offline observation");
+        store.SaveRound([new(six, 18)], jump, now.AddMinutes(5));
+        Check(store.Queue().Count == 4, "outbox is idempotent for repeated scans");
+        Check(store.ReadDrafts().Count == 4 && store.ReadDrafts().Count(item => item.Media.Kind == Kind.Season) == 1,
+            "three independent episode prompts and one season prompt");
+        store.SetAccount("two");
+        Check(store.Queue().Count == 0, "account switch isolates the outbox");
+        store.SetAccount("one");
+        Check(store.Queue().Count == 4 && store.ReadDrafts().Count == 4, "returning to previous account restores pending drafts");
+    }
+
+    using var resumed = new LocalStore(database);
+    var restoredMatches = new PendingMatches(resumed);
+    Check(restoredMatches.Read().Length == 2 && restoredMatches.Read().All(match => match.Notified),
+        "pending items and notification state survive application restart and a temporarily absent card");
+    restoredMatches.Observe([unlinkedEpisode], []);
+    Check(restoredMatches.Read() is [{ Item: var remaining }] && remaining == unlinkedMovie,
+        "a successful match removes only the confirmed item");
+    Check(resumed.Queue().Count == 4, "outbox persisted across restart");
+    Check(resumed.GetJson<ObservedRound[]>("unprocessed")?.Length == 1, "unprocessed offline observation survived restart");
+    var episodeDraft = resumed.FindDraft(three.Key)! with { Stars = 9 };
+    var seasonDraft = resumed.FindDraft(season.Key)! with { Stars = 7 };
+    resumed.SaveRatingInput(episodeDraft, episodeDraft.Stars, "", true);
+    resumed.SaveRatingInput(seasonDraft, seasonDraft.Stars, "", true);
+    resumed.Set("client_id", "test-client");
+    resumed.SetSecret("oauth", JsonSerializer.Serialize(new TraktToken("test-token", "refresh", now.AddYears(20))));
+    using var mock = new MockTrakt();
+    using var http = new HttpClient(mock);
+    var client = new TraktClient(resumed, http);
+    foreach (var job in resumed.Queue())
+    {
+        await client.DeliverAsync(job, CancellationToken.None);
+        resumed.Sent(job);
+    }
+    Check(resumed.Queue().Count == 0, "successful jobs leave the outbox");
+    Check(resumed.FindDraft(three.Key)!.TraktDone && resumed.FindDraft(season.Key)!.TraktDone, "rating status persisted");
+    var ratings = mock.Requests.Where(r => r.Path == "/sync/ratings").ToArray();
+    Check(ratings.Length == 2 && HasRating(ratings[0].Body, "episodes", three.Id, 9) &&
+        HasRating(ratings[1].Body, "seasons", season.Id, 7), "ratings target exact episode and season IDs");
+    Check(mock.Requests.Count(r => r.Method == "POST" && r.Path == "/sync/history") == 2,
+        "already-watched episode was skipped after history check");
+    var pause = mock.Requests.Single(r => r.Path == "/scrobble/pause");
+    Check(JsonDocument.Parse(pause.Body).RootElement.GetProperty("progress").GetDouble() == 18, "resume uses real percentage");
+
+    resumed.SetSecret("oauth", JsonSerializer.Serialize(new TraktToken("expired", "refresh", DateTimeOffset.UtcNow.AddMinutes(-1))));
+    Check(await client.CheckAccountAsync(CancellationToken.None) == "one",
+        "the account can be checked after a User-Agent-authenticated token refresh");
+    Check(JsonSerializer.Deserialize<TraktToken>(resumed.GetSecret("oauth")!)?.Refresh == "rotated",
+        "the refreshed credentials are persisted");
+    mock.RejectRefresh = true;
+    resumed.SetSecret("oauth", JsonSerializer.Serialize(new TraktToken("expired", "refresh", DateTimeOffset.UtcNow.AddMinutes(-1))));
+    bool needsAuthorization;
+    try
+    {
+        await client.CheckAccountAsync(CancellationToken.None);
+        needsAuthorization = false;
+    }
+    catch (HttpRequestException error)
+    {
+        needsAuthorization = error.StatusCode == HttpStatusCode.Unauthorized;
+    }
+    Check(needsAuthorization, "a rejected refresh is actionable as authorization rather than a network outage");
+
+    const string subject = "https://movie.douban.com/subject/10001/";
+    var filmDraft = new Draft(movie, DoubanUrl: subject);
+    resumed.SaveDraft(filmDraft);
+    filmDraft = resumed.SaveRatingInput(filmDraft, 9, "短评", true);
+    Check(resumed.Queue().Count == 0, "movie does not enqueue an unrelated Trakt rating");
+    resumed.ConfirmWebRating(filmDraft, RatingSite.Douban, subject, "one");
+    Check(resumed.FindDraft(movie.Key) is { ImdbDone: false, DoubanDone: true }, "partial success retains the pending destination");
+    resumed.ConfirmWebRating(filmDraft, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Imdb)!, "one");
+    var edited = resumed.SaveRatingInput(filmDraft, 10, "短评", false);
+    Check(edited is { ImdbDone: false, DoubanDone: true }, "changing 9 to 10 preserves an already confirmed five-star Douban rating");
+    resumed.ConfirmWebRating(filmDraft, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Imdb)!, "one");
+    Check(!resumed.FindDraft(movie.Key)!.ImdbDone, "a stale acknowledgement cannot publish a newly edited score");
+    resumed.ConfirmWebRating(edited, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Imdb)!, "two");
+    Check(!resumed.FindDraft(movie.Key)!.ImdbDone, "a late receipt from another account is ignored");
+    resumed.ConfirmWebRating(edited, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Imdb)!, "one");
+    edited = resumed.SaveRatingInput(edited, 10, "补充短评", true);
+    Check(edited is { DoubanDone: false, ImdbDone: true }, "a comment edit reopens only Douban");
+    resumed.SaveRatingInput(episodeDraft, 8, "text never sent", true);
+    resumed.SaveRatingInput(episodeDraft, 8, "", true);
+    Check(resumed.Queue().Count == 1 && resumed.FindDraft(episodeDraft.Media.Key)!.Comment == "", "one pending Trakt score with no episode comment");
+    resumed.SaveRatingInput(episodeDraft, 6, "", false);
+    Check(resumed.Queue().Count == 0, "saving a changed draft withdraws an obsolete queued rating");
+}
+finally
+{
+    foreach (var suffix in new[] { "", "-wal", "-shm" })
+        if (File.Exists(database + suffix)) File.Delete(database + suffix);
+}
+await RatingBrowserChecks.RunAsync(Check);
+await RatingWindowChecks.RunAsync(Check);
+Console.WriteLine($"{checks} BmhTrakt checks passed.");
+
+Media Episode(int id, int series, int number) => new(Kind.Episode, id, "Show", ShowId: 100, Season: series,
+    Episode: number, SeasonId: 200 + series, Aired: now.AddDays(-2));
+IReadOnlyList<Change> Compare(Media media, double progress) => SyncRules.Compare([new(media, 20)],
+    [new(media, progress)], catalogs, now);
+void Check(bool condition, string name)
+{
+    if (!condition) throw new InvalidOperationException(name);
+    checks++;
+}
+static bool HasRating(string json, string kind, int id, int stars)
+{
+    using var document = JsonDocument.Parse(json);
+    var value = document.RootElement.GetProperty(kind)[0];
+    return value.GetProperty("ids").GetProperty("trakt").GetInt32() == id &&
+        value.GetProperty("rating").GetInt32() == stars;
+}
+
+internal sealed class MockTrakt : HttpMessageHandler
+{
+    public List<(string Method, string Path, string Body)> Requests { get; } = new();
+    public bool RejectRefresh { get; set; }
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var path = request.RequestUri!.AbsolutePath;
+        var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
+        if (request.Headers.UserAgent.ToString() != "BmhTrakt/1.0")
+            return new(HttpStatusCode.Forbidden);
+        if (request.RequestUri.Host == "auth.trakt.tv" && path == "/oauth/token" && request.Method == HttpMethod.Post)
+        {
+            if (RejectRefresh) return new(HttpStatusCode.BadRequest);
+            const string refresh = "{\"access_token\":\"test-token\",\"refresh_token\":\"rotated\",\"expires_in\":3600}";
+            return new(HttpStatusCode.OK) { Content = new StringContent(refresh, Encoding.UTF8, "application/json") };
+        }
+        if (request.Headers.Authorization?.Parameter != "test-token") throw new InvalidOperationException("incorrect authorization");
+        Requests.Add((request.Method.Method, path, body));
+        var result = path switch
+        {
+            "/sync/history/episodes/3" => "[{}]",
+            var item when item.StartsWith("/sync/history/", StringComparison.Ordinal) => "[]",
+            "/sync/history" => "{\"added\":{\"episodes\":1}}",
+            "/sync/ratings" => "{\"added\":{\"episodes\":1,\"seasons\":1}}",
+            "/scrobble/pause" => "{\"action\":\"pause\"}",
+            "/users/settings" => "{\"user\":{\"ids\":{\"slug\":\"one\"}}}",
+            _ => throw new InvalidOperationException(path)
+        };
+        return new(HttpStatusCode.OK) { Content = new StringContent(result, Encoding.UTF8, "application/json") };
+    }
+}

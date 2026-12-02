@@ -1,0 +1,264 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using System.Security.Cryptography;
+
+namespace BmhTrakt;
+
+internal sealed class LocalStore : IDisposable
+{
+    private readonly SqliteConnection db;
+    private readonly object gate = new();
+    public event Action? RatingsChanged;
+    public static string AppData => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BmhTrakt");
+
+    public LocalStore(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+        db = new(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+        db.Open();
+        using var schema = db.CreateCommand();
+        schema.CommandText = """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS outbox (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS drafts (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS finishes (key TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS account_archive (
+                account TEXT NOT NULL, source TEXT NOT NULL, key TEXT NOT NULL, payload TEXT,
+                PRIMARY KEY (account, source, key)
+            );
+            """;
+        schema.ExecuteNonQuery();
+    }
+
+    private SqliteCommand Command(string sql, SqliteTransaction? tx, params (string Name, object Value)[] values)
+    {
+        var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = sql;
+        foreach (var (name, value) in values) cmd.Parameters.AddWithValue(name, value);
+        return cmd;
+    }
+
+    private int Write(string sql, SqliteTransaction? tx, params (string Name, object Value)[] values)
+    {
+        using var cmd = Command(sql, tx, values);
+        return cmd.ExecuteNonQuery();
+    }
+
+    private string? Scalar(string sql, string key, SqliteTransaction? tx = null)
+    {
+        using var cmd = Command(sql, tx, ("$key", key));
+        return cmd.ExecuteScalar() as string;
+    }
+
+    public string? Get(string key)
+    {
+        lock (gate) return Scalar("SELECT value FROM settings WHERE key = $key", key);
+    }
+
+    public void Set(string key, string? value)
+    {
+        lock (gate)
+        {
+            if (value is null) Write("DELETE FROM settings WHERE key = $key", null, ("$key", key));
+            else SetSetting(key, value, null);
+        }
+    }
+
+    private void SetSetting(string key, string value, SqliteTransaction? tx) => Write(
+        "INSERT INTO settings VALUES ($key,$p) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        tx, ("$key", key), ("$p", value));
+
+    public void SetSecret(string key, string value)
+    {
+        Set(key, Protect(value));
+    }
+
+    private static string Protect(string value) => Convert.ToBase64String(
+        ProtectedData.Protect(Encoding.UTF8.GetBytes(value), null, DataProtectionScope.CurrentUser));
+
+    public string? GetSecret(string key)
+    {
+        var encoded = Get(key);
+        return encoded is null ? null : Encoding.UTF8.GetString(ProtectedData.Unprotect(
+            Convert.FromBase64String(encoded), null, DataProtectionScope.CurrentUser));
+    }
+
+    public T? GetJson<T>(string key) => Get(key) is string value ? JsonSerializer.Deserialize<T>(value) : default;
+
+    public void SetJson<T>(string key, T value) => Set(key, JsonSerializer.Serialize(value));
+
+    public string? CurrentAccount => Get("account");
+
+    public void SetAccount(string account, string? authorization = null)
+    {
+        bool switched = false;
+        lock (gate)
+        {
+            using var tx = db.BeginTransaction();
+            var previous = Scalar("SELECT value FROM settings WHERE key = $key", "account", tx);
+            if (previous is not null && previous != account)
+            {
+                switched = true;
+                Write("""
+                    INSERT OR REPLACE INTO account_archive SELECT $old,'outbox',key,payload FROM outbox;
+                    INSERT OR REPLACE INTO account_archive SELECT $old,'drafts',key,payload FROM drafts;
+                    INSERT OR REPLACE INTO account_archive SELECT $old,'finishes',key,NULL FROM finishes;
+                    INSERT OR REPLACE INTO account_archive SELECT $old,'settings',key,value FROM settings
+                        WHERE key IN ('baseline','preview_baseline','unprocessed');
+                    DELETE FROM outbox;
+                    DELETE FROM drafts;
+                    DELETE FROM finishes;
+                    DELETE FROM settings WHERE key IN ('baseline','preview_baseline','unprocessed');
+                    INSERT INTO outbox SELECT key,payload FROM account_archive WHERE account=$new AND source='outbox';
+                    INSERT INTO drafts SELECT key,payload FROM account_archive WHERE account=$new AND source='drafts';
+                    INSERT INTO finishes SELECT key FROM account_archive WHERE account=$new AND source='finishes';
+                    INSERT INTO settings SELECT key,payload FROM account_archive WHERE account=$new AND source='settings';
+                    DELETE FROM account_archive WHERE account=$new;
+                    """, tx, ("$old", previous), ("$new", account));
+            }
+            SetSetting("account", account, tx);
+            if (authorization is not null) SetSetting("oauth", Protect(authorization), tx);
+            tx.Commit();
+        }
+        if (switched) RatingsChanged?.Invoke();
+    }
+
+    public void SaveRound(IReadOnlyList<ListedItem>? snapshot, IReadOnlyList<Change> changes, DateTimeOffset now,
+        IReadOnlyList<ObservedRound>? remaining = null)
+    {
+        bool addedDrafts = false;
+        lock (gate)
+        {
+            using var tx = db.BeginTransaction();
+            if (snapshot is not null) SetSetting("baseline", JsonSerializer.Serialize(snapshot), tx);
+            if (remaining is not null) SetSetting("unprocessed", JsonSerializer.Serialize(remaining), tx);
+            foreach (var change in changes)
+            {
+                var media = change.Media;
+                if (change.Watched)
+                {
+                    if (Write("INSERT OR IGNORE INTO finishes VALUES ($key)", tx, ("$key", media.Key)) == 0) continue;
+                    Write("DELETE FROM outbox WHERE key=$key", tx, ("$key", "pause:" + media.Key));
+                    Enqueue(new(media, "watch", 0, now, change.Inferred), tx);
+                    AddDraft(new(media), tx);
+                    addedDrafts = true;
+                    if (SyncRules.SeasonInvitation(media) is { } season)
+                        AddDraft(new(season), tx);
+                }
+                else if (Scalar("SELECT key FROM finishes WHERE key=$key", media.Key, tx) is null)
+                {
+                    Enqueue(new(media, "pause", change.Progress, now), tx);
+                }
+            }
+            tx.Commit();
+        }
+        if (addedDrafts) RatingsChanged?.Invoke();
+    }
+
+    private void AddDraft(Draft draft, SqliteTransaction tx) => Write(
+        "INSERT OR IGNORE INTO drafts VALUES ($key,$p)", tx, ("$key", draft.Media.Key), ("$p", JsonSerializer.Serialize(draft)));
+
+    public void SaveDraft(Draft draft)
+    {
+        lock (gate) WriteDraft(draft);
+        RatingsChanged?.Invoke();
+    }
+
+    private void WriteDraft(Draft draft, SqliteTransaction? tx = null) => Write(
+        "INSERT INTO drafts VALUES ($key,$p) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload",
+        tx, ("$key", draft.Media.Key), ("$p", JsonSerializer.Serialize(draft)));
+
+    public Draft? FindDraft(string key)
+    {
+        lock (gate)
+        {
+            var json = Scalar("SELECT payload FROM drafts WHERE key=$key", key);
+            return json is null ? null : JsonSerializer.Deserialize<Draft>(json);
+        }
+    }
+
+    public IReadOnlyList<Draft> ReadDrafts() { lock (gate) return Read<Draft>("SELECT payload FROM drafts ORDER BY rowid"); }
+
+    public Draft SaveRatingInput(Draft previous, int? stars, string comment, bool submit)
+    {
+        Draft draft;
+        lock (gate)
+        {
+            var current = FindDraft(previous.Media.Key) ?? throw new InvalidOperationException("评分条目已切换。");
+            draft = current.Edit(stars, comment);
+            using var tx = db.BeginTransaction();
+            WriteDraft(draft, tx);
+            string jobKey = "rating:" + draft.Media.Key;
+            if (current.Stars != stars)
+                Write("DELETE FROM outbox WHERE key=$key", tx, ("$key", jobKey));
+            if (submit && stars is int score && draft.Media.Kind != Kind.Movie && !draft.TraktDone &&
+                Scalar("SELECT key FROM outbox WHERE key=$key", jobKey, tx) is null)
+                Enqueue(new(draft.Media, "rating", score, DateTimeOffset.UtcNow), tx);
+            tx.Commit();
+        }
+        RatingsChanged?.Invoke();
+        return draft;
+    }
+
+    public void ConfirmWebRating(Draft submitted, RatingSite site, string target, string? account)
+    {
+        lock (gate)
+        {
+            if (CurrentAccount != account || FindDraft(submitted.Media.Key) is not { } latest ||
+                latest.Stars is not int stars || submitted.Stars is not int original ||
+                site.Stars(stars) != site.Stars(original)) return;
+            if (site == RatingSite.Imdb &&
+                RatingSites.ImdbTitle(Get("imdb:" + latest.Media.Key) ?? latest.Media.Imdb) == target)
+                WriteDraft(latest with { ImdbDone = true });
+            else if (site == RatingSite.Douban && latest.Comment == submitted.Comment &&
+                site.Subject(latest.DoubanUrl) == target)
+                WriteDraft(latest with { DoubanDone = true });
+            else return;
+        }
+        RatingsChanged?.Invoke();
+    }
+
+    private void Enqueue(SyncJob job, SqliteTransaction tx) => Write(
+        "INSERT INTO outbox VALUES ($key,$p) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload",
+        tx, ("$key", job.Key), ("$p", JsonSerializer.Serialize(job)));
+
+    public IReadOnlyList<SyncJob> Queue() { lock (gate) return Read<SyncJob>("SELECT payload FROM outbox ORDER BY rowid"); }
+
+    public void Sent(SyncJob job)
+    {
+        bool ratingConfirmed = false;
+        lock (gate)
+        {
+            using var tx = db.BeginTransaction();
+            var count = Write("DELETE FROM outbox WHERE key=$key AND payload=$p", tx,
+                ("$key", job.Key), ("$p", JsonSerializer.Serialize(job)));
+            if (count > 0 && job.Action == "rating" &&
+                Scalar("SELECT payload FROM drafts WHERE key=$key", job.Media.Key, tx) is string json &&
+                JsonSerializer.Deserialize<Draft>(json) is { } draft && draft.Stars == job.Value)
+            {
+                WriteDraft(draft with { TraktDone = true }, tx);
+                ratingConfirmed = true;
+            }
+            tx.Commit();
+        }
+        if (ratingConfirmed) RatingsChanged?.Invoke();
+    }
+
+    private List<T> Read<T>(string sql)
+    {
+        using var cmd = Command(sql, null);
+        using var reader = cmd.ExecuteReader();
+        var items = new List<T>();
+        while (reader.Read()) items.Add(JsonSerializer.Deserialize<T>(reader.GetString(0))!);
+        return items;
+    }
+
+    public void Dispose() { lock (gate) db.Dispose(); }
+}

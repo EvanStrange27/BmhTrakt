@@ -1,0 +1,58 @@
+# BmhTrakt
+
+[简体中文](README.zh-CN.md) · [Download for Windows x64](https://github.com/EvanStrange27/BmhTrakt/releases/latest/download/BmhTrakt.Desktop-win-Setup.exe) · [Release notes and checksums](https://github.com/EvanStrange27/BmhTrakt/releases/latest)
+
+BmhTrakt reads **Recent Watching** (最近观看) in the NetEase BaoMiHua Windows client and syncs your watch history and resume progress to Trakt. After a movie, episode or season, a Windows notification opens a rating form. The tray app's interface is in Simplified Chinese.
+
+## Install and connect
+
+1. Run the Windows x64 installer linked above. Setup checks for the .NET 8 Desktop Runtime and Microsoft Edge WebView2. The app targets Windows 10 build 19041 or later, including Windows 11. If you have a development copy running, exit it from the tray first.
+2. Find the purple double arrows in the notification area. Right-click and choose **检查连接与登录** (connections and sign-in). Register your own Trakt application, enter `http://127.0.0.1:17381/` as its redirect URI, paste its **Client ID** into BmhTrakt and select **登录 Trakt**. [Register a Trakt application](https://developer.trakt.tv/docs/create-an-app)
+3. Sign in to IMDb and Douban from the same panel. Each service opens inside the app and keeps its own login session. You can finish any verification there.
+4. Open **最近观看** in BaoMiHua and choose **立即同步** (sync now) in the tray. Preview is on by default. Review the readings and resolve ambiguous titles under **待匹配条目** by supplying the correct Trakt title link. Enable **启用实际 Trakt 同步和评分通知** when ready. The first successful live scan establishes a baseline. Subsequent changes enter the sync queue.
+
+To start the app when you sign in to Windows, enable **开机启动** in the tray. To update, choose **检查更新**. The installed app checks this repository's stable GitHub Releases and asks before downloading and restarting. The download link above always points to the latest installer.
+
+## What becomes watched
+
+| Recent Watching entry | Completion rule |
+| --- | --- |
+| Movie or ordinary episode | At least 85% |
+| Season finale, series finale or latest aired episode of an ongoing series | At least 70% |
+| Same show moves from episode 3 to 6 between checks | Mark episodes 3, 4 and 5 watched. Apply episode 6's own threshold. Cross-season jumps follow Trakt's regular episode order. |
+
+The app checks every five minutes through Windows UI Automation. It first tries to read the client in the background. Automatic recovery may open or restore BaoMiHua only when the desktop is unlocked and AutoBlack covers **all** monitors. A bright screen, fresh user input or active playback defers recovery. **立即同步** lets you open the client on demand. Progress displayed from another device follows the same rules. Partial progress and unsent changes are saved locally for retry.
+
+## Ratings and notifications
+
+Choose a single score from **1 to 10**. The app uses the score for each destination below. A 9 or 10 becomes 5 stars on Douban, and an optional comment goes only to Douban.
+
+| Rate | Destinations |
+| --- | --- |
+| Movie | IMDb movie and Douban movie |
+| Episode | IMDb episode and Trakt episode |
+| Season | Trakt season and the corresponding Douban season entry |
+
+Each completed movie, episode and season gets its own invitation, including episodes inferred from a jump. A season finale produces two invitations. Open **待评分** for pending ratings. Once all destinations confirm submission, the entry leaves the list. A partially submitted rating can be retried at the remaining sites. Uncertain matches, authorization problems, repeated sync failures and recovery also appear as Windows notifications.
+
+## Data on your PC
+
+The per-user SQLite file at `%LOCALAPPDATA%\BmhTrakt\state.sqlite` holds preferences, the baseline, pending changes and rating drafts. Windows protects Trakt tokens for the current user. Embedded browser sessions live in `%LOCALAPPDATA%\BmhTrakt\WebProfiles`. The installer uses the separate `BmhTrakt.Desktop` application directory. Release downloads contain the application and its dependencies.
+
+## Build, test and publish
+
+Use Windows x64, the .NET 8 SDK and WebView2. From a clean checkout, run the following in PowerShell.
+
+```powershell
+dotnet restore tests/BmhTrakt.Tests/BmhTrakt.Tests.csproj --locked-mode
+dotnet run -c Release --no-restore --project tests/BmhTrakt.Tests/BmhTrakt.Tests.csproj
+./scripts/Build-Release.ps1
+```
+
+The packaging script writes a Windows installer, a full update package, the Velopack feed and SHA-256 checksums under `artifacts/releases/<version>/`. The update source is the GitHub repository URL in [Directory.Build.props](Directory.Build.props). For a new official release, update the version there, commit and push the matching `vX.Y.Z` tag, then run `gh workflow run release.yml --ref vX.Y.Z`. The workflow tests the tagged code and publishes the assets together.
+
+## Code origins and rights
+
+The reader, sync rules, matching logic, database, rating adapters and tray UI were written for BmhTrakt. Velopack provides installation and updates. Microsoft.Data.Sqlite uses SQLitePCLRaw and SQLite. AutoBlack is an optional external integration. The Trakt web project supplied the Trakt mark. Each dependency and asset has its source and terms listed in the [third-party notices](THIRD_PARTY_NOTICES.md).
+
+Copyright © 2026 EvanStrange27. **All rights reserved** in the original project. Third-party materials retain their own terms. BmhTrakt uses Trakt but is not endorsed or certified by Trakt. [Project rights notice](LICENSE)
