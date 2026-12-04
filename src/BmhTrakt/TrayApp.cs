@@ -30,6 +30,9 @@ internal sealed partial class TrayApp : Application
     private readonly Forms.NotifyIcon tray;
     private readonly System.Drawing.Icon icon;
     private readonly DispatcherTimer timer;
+    private readonly ScanSchedule schedule = new();
+    private int scanMinutes;
+    private PlaybackMonitor? playback;
     private readonly string exePath = Environment.ProcessPath!;
     private Window? panel;
     private Forms.ToolStripMenuItem? startup;
@@ -47,7 +50,7 @@ internal sealed partial class TrayApp : Application
         if (args is [var probe, var path] && probe is "--probe" or "--probe-recovery" or "--probe-manual")
         {
             var foreground = ForegroundWindow();
-            var sample = new RecentReader(() => null).Read(probe == "--probe-manual", CancellationToken.None,
+            var sample = new RecentReader(() => null).Read(probe == "--probe-manual" ? ScanTrigger.Manual : ScanTrigger.Scheduled, CancellationToken.None,
                 backgroundOnly: probe == "--probe");
             File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new
             {
@@ -71,8 +74,15 @@ internal sealed partial class TrayApp : Application
         runner.DraftsChanged += NotifyPending;
         icon = new(Path.Combine(AppContext.BaseDirectory, "Sync.ico"), Forms.SystemInformation.SmallIconSize);
         tray = new() { Icon = icon, Text = "爆米花 → Trakt" };
-        timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(5) };
-        timer.Tick += async (_, _) => await ScanAsync(false);
+        scanMinutes = ScanSchedule.TryMinutes(store.Get(ScanSchedule.IntervalKey), out int saved) ? saved : ScanSchedule.DefaultMinutes;
+        timer = new DispatcherTimer();
+        timer.Tick += async (_, _) =>
+        {
+            var now = Environment.TickCount64;
+            bool due = schedule.TakeScheduled(scanMinutes, now);
+            timer.Interval = schedule.UntilScheduled(now);
+            if (due) await ScanAsync(false);
+        };
     }
 
     protected override void OnStartup(StartupEventArgs e)
@@ -108,26 +118,52 @@ internal sealed partial class TrayApp : Application
         menu.Items.Add(updates);
         menu.Items.Add("关于", null, (_, _) => ShowAbout());
         menu.Items.Add(new Forms.ToolStripSeparator());
-        menu.Items.Add("退出", null, (_, _) => Shutdown());
+        menu.Items.Add("退出", null, async (_, _) => await QuitAsync());
         tray.ContextMenuStrip = menu;
         tray.DoubleClick += (_, _) => ShowInbox();
         tray.Visible = true;
-        timer.Start();
+        ResetScanTimer();
+        playback = new PlaybackMonitor(Dispatcher, OnPlaybackObservation, () => schedule.HasPlaybackRequest);
         if (args.Data is AppNotificationActivatedEventArgs opening) DispatchNotification(opening.Argument);
         else if (e.Args.Contains("--settings", StringComparer.Ordinal)) ShowPanel(false);
     }
 
     private string? lastScanMessage;
 
-    private async Task ScanAsync(bool manual)
+    private async Task ScanAsync(bool manual) =>
+        await ScanAsync(manual ? ScanTrigger.Manual : ScanTrigger.Scheduled);
+
+    private void ResetScanTimer()
     {
+        timer.Stop();
+        var now = Environment.TickCount64;
+        schedule.ResetInterval(scanMinutes, now);
+        timer.Interval = schedule.UntilScheduled(now);
+        timer.Start();
+    }
+
+    private async void OnPlaybackObservation(ClientActivity activity)
+    {
+        if (stopping) return;
+        var now = Environment.TickCount64;
+        schedule.Observe(activity, now);
+        if (runner.IsBusy || schedule.ReadyPlayback(activity, now) is not int revision) return;
+        var result = await ScanAsync(ScanTrigger.PlaybackExit);
+        if (result is not null)
+            schedule.FinishPlayback(revision, Environment.TickCount64, result.Success, result.ActionableFailure);
+    }
+
+    private async Task<ReadResult?> ScanAsync(ScanTrigger trigger)
+    {
+        if (stopping) return null;
         try
         {
-            var result = await runner.RunAsync(manual, exit.Token);
+            var result = await runner.RunAsync(trigger, exit.Token);
+            if (stopping) return null;
             if (result is null)
             {
-                if (manual) UpdateStatus("正在检查最近观看。");
-                return;
+                if (trigger == ScanTrigger.Manual) UpdateStatus("正在检查最近观看。");
+                return null;
             }
             UpdateStatus(result.Message);
             RefreshPreview();
@@ -139,8 +175,10 @@ internal sealed partial class TrayApp : Application
                 ObserveIncident("source", source);
                 ObserveIncident("trakt", result.TraktHealth);
             }
+            return result.Read;
         }
         catch (OperationCanceledException) when (exit.IsCancellationRequested) { }
+        return null;
     }
 
     private void UpdateStatus(string message)
@@ -232,18 +270,28 @@ internal sealed partial class TrayApp : Application
         }
     }
 
+    private async Task QuitAsync()
+    {
+        if (stopping) return;
+        stopping = true;
+        timer.Stop();
+        playback?.Dispose();
+        playback = null;
+        exit.Cancel();
+        await runner.WaitUntilIdleAsync();
+        Shutdown();
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
-        if (!stopping)
-        {
-            stopping = true;
-            timer.Stop();
-            exit.Cancel();
-            tray.Visible = false;
-            tray.Dispose();
-            icon.Dispose();
-            http.Dispose();
-        }
+        stopping = true;
+        timer.Stop();
+        playback?.Dispose();
+        exit.Cancel();
+        tray.Visible = false;
+        tray.Dispose();
+        icon.Dispose();
+        http.Dispose();
         base.OnExit(e);
     }
 

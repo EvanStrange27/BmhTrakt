@@ -21,7 +21,9 @@ To start the app when you sign in to Windows, enable **开机启动** in the tra
 | Season finale, series finale or latest aired episode of an ongoing series | At least 70% |
 | Same show moves from episode 3 to 6 between checks | Mark episodes 3, 4 and 5 watched. Apply episode 6's own threshold. Cross-season jumps follow Trakt's regular episode order. |
 
-The app checks every five minutes through Windows UI Automation. It first tries to read the client in the background. Automatic recovery may open or restore BaoMiHua only when the desktop is unlocked and AutoBlack covers **all** monitors. A bright screen, fresh user input or active playback defers recovery. **立即同步** lets you open the client on demand. Progress displayed from another device follows the same rules. Partial progress and unsent changes are saved locally for retry.
+The app checks Recent Watching every **60 minutes** by default. Change **自动检查间隔（分钟）** in the connections panel to any positive whole number of minutes. Saving the setting starts a new interval immediately. Scheduled checks try the background first and open or switch BaoMiHua only when the desktop is unlocked and AutoBlack covers **all** monitors. Progress displayed from another device follows the same rules.
+
+Exiting the BaoMiHua player on this PC starts an extra check after about two seconds, including when you stop early. The check can briefly open or switch BaoMiHua with the screen on and waits for the desktop to unlock, active playback to end, or input in the client to settle. Pause, full-screen changes and continuous playback without leaving the player do not trigger an extra check. **立即同步** runs a manual check. The app restores the original tab, window state and Recent Watching scroll position before contacting Trakt. If you take over the window, your current view takes precedence. Partial progress and unsent changes are saved locally for retry.
 
 ## Ratings and notifications
 

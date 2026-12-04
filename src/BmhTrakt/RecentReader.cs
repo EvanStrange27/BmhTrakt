@@ -13,27 +13,34 @@ namespace BmhTrakt;
 
 internal sealed record ReadResult(bool Success, string Message, IReadOnlyList<RecentItem> Items, bool ActionableFailure = false);
 
-internal sealed class RecentReader(Func<string?> configuredExe)
+internal sealed partial class RecentReader(Func<string?> configuredExe)
 {
     private const string ProcessName = "BaoMiHua";
     private static readonly PropertyCondition Bars = new(AutomationElement.AutomationIdProperty, "progressBar");
     private static readonly PropertyCondition Grid = new(AutomationElement.AutomationIdProperty, "ImageGridView");
 
-    public ReadResult Read(bool manual, CancellationToken stop, bool backgroundOnly = false)
+    public ReadResult Read(ScanTrigger trigger, CancellationToken stop, bool backgroundOnly = false)
     {
         if (!DesktopAvailable()) return Unavailable("桌面未解锁，等待下轮检查。");
-        var window = Window();
         try
         {
+            if (trigger == ScanTrigger.PlaybackExit && !InputQuiet()) return Unavailable("正在操作爆米花，稍后同步。");
+            var client = InspectClient();
+            if (client.Activity == ClientActivity.Playing) return Unavailable("检测到爆米花播放界面，等待播放退出。");
+            var window = client.Library;
             var input = LastInput();
-            if (window != IntPtr.Zero && ReadPage(window, stop, () => DesktopAvailable() &&
-                    (GetForegroundWindow() != window || LastInput() == input),
-                    manual || GetForegroundWindow() != window) is { } background)
-                return background;
+            var originalForeground = GetForegroundWindow();
+            bool CanRestoreScroll() => OwnsView(window, originalForeground, input);
+            if (window != IntPtr.Zero && IsWindowVisible(window) && ReadPage(window, stop, () => DesktopAvailable() &&
+                    CanRestoreScroll() && (trigger != ScanTrigger.Scheduled || LastInput() == input || GetForegroundWindow() != window),
+                    CanRestoreScroll, trigger != ScanTrigger.Scheduled || GetForegroundWindow() != window) is { } background)
+                return InspectClient().Activity == ClientActivity.Library
+                    ? background : Unavailable("爆米花窗口有变化，稍后读取。");
             if (backgroundOnly) return Unavailable("后台未找到已打开的最近观看页面。");
-            if (!manual && AutoBlackWait(AutoBlackScreen.Read()) is { } waiting)
+            if (trigger == ScanTrigger.Scheduled && AutoBlackWait(AutoBlackScreen.Read()) is { } waiting)
                 return Unavailable(waiting);
-            return Recover(window, manual, stop);
+            if (client.Activity == ClientActivity.Unknown) return Unavailable("爆米花窗口暂未就绪，稍后读取。");
+            return Recover(client, trigger, stop);
         }
         catch (Exception e) when (e is ElementNotAvailableException or InvalidOperationException or COMException
             or System.ComponentModel.Win32Exception)
@@ -42,82 +49,132 @@ internal sealed class RecentReader(Func<string?> configuredExe)
         }
     }
 
-    private ReadResult Recover(IntPtr window, bool manual, CancellationToken stop)
+    private ReadResult Recover(ClientSnapshot client, ScanTrigger trigger, CancellationToken stop)
     {
-        var started = false;
-        var wasMinimized = window != IntPtr.Zero && IsIconic(window);
-        var wasHidden = window != IntPtr.Zero && !IsWindowVisible(window);
+        var window = client.Library;
         var previousForeground = GetForegroundWindow();
         var initialInput = LastInput();
-        bool CanRestore() => DesktopAvailable() && (manual || initialInput is not null && LastInput() == initialInput);
+        WindowState? saved = null;
+        WindowPlacement? temporaryPlacement = null;
+        Process? launched = null;
+        TabIdentity? recentTab = null;
+        bool changedTab = false;
+        bool MayRestoreView() => OwnsView(window, previousForeground, initialInput)
+            && (!temporaryPlacement.HasValue || temporaryPlacement == Placement(window));
+
         string? WaitReason()
         {
             if (!DesktopAvailable()) return "桌面未解锁，等待下轮检查。";
-            if (manual) return null;
-            if (initialInput is null || LastInput() != initialInput) return "键鼠状态发生变化，已结束读取。";
-            return AutoBlackWait(AutoBlackScreen.Read());
+            if (!MayRestoreView()) return "爆米花窗口已由你接管，稍后读取。";
+            if (trigger == ScanTrigger.Scheduled)
+            {
+                if (initialInput is null || LastInput() != initialInput) return "键鼠状态发生变化，已结束读取。";
+                return AutoBlackWait(AutoBlackScreen.Read());
+            }
+            return null;
         }
-        bool CanContinue() => WaitReason() is null;
-        string? previousTab = null;
-        try
+
+        ReadResult ReadTemporarily()
         {
+            stop.ThrowIfCancellationRequested();
             if (window == IntPtr.Zero)
             {
                 var exe = FindExecutable();
                 if (exe is null) return Unavailable("找不到爆米花。请在设置中填写客户端路径。", actionable: true);
                 if (WaitReason() is { } beforeLaunch) return Unavailable(beforeLaunch);
-                using var process = Process.Start(new ProcessStartInfo(exe)
+                if (InspectClient().Activity != ClientActivity.Closed)
+                    return Unavailable("爆米花已打开，稍后读取。");
+                launched = Process.Start(new ProcessStartInfo(exe)
                     { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
-                started = true;
-                for (int i = 0; i < 32 && CanContinue() && window == IntPtr.Zero; i++)
+                if (launched is null) return Unavailable("未能启动爆米花。", actionable: true);
+                for (int i = 0; i < 32 && window == IntPtr.Zero && WaitReason() is null && !launched.HasExited; i++)
                 {
                     StopWait(stop, 250);
-                    window = Window();
+                    window = InspectClient(processOnly: launched.Id).Library;
                 }
                 if (window == IntPtr.Zero)
                     return WaitReason() is { } interrupted ? Unavailable(interrupted)
                         : Unavailable("爆米花窗口尚未就绪。", actionable: true);
             }
             if (WaitReason() is { } beforeRestore) return Unavailable(beforeRestore);
-            if (IsIconic(window) || !IsWindowVisible(window)) ShowWindow(window, 4);
-            if (IsPlaybackWindow(window)) return Unavailable("检测到爆米花播放界面，等待下轮检查。");
-            var root = AutomationElement.FromHandle(window);
-            var nav = Navigation(root);
-            previousTab = nav.FirstOrDefault(tab => Selection(tab)?.Current.IsSelected == true)?.Current.Name;
-            var recent = nav.FirstOrDefault(tab => tab.Current.Name.Contains("最近观看", StringComparison.Ordinal));
+            if (InspectClient().Activity != ClientActivity.Library)
+                return Unavailable("爆米花窗口有变化，稍后读取。");
+            if (launched is null)
+            {
+                if (Placement(window) is not { } placement)
+                    return Unavailable("暂时无法确认爆米花原窗口位置，稍后读取。");
+                saved = new(placement, IsWindowVisible(window));
+                temporaryPlacement = placement;
+            }
             if (WaitReason() is { } beforeSelect) return Unavailable(beforeSelect);
-            if (recent is null) return Unavailable("找不到最近观看入口。", actionable: true);
-            if (Selection(recent) is { } selector && !selector.Current.IsSelected) selector.Select();
+            if (IsIconic(window) || !IsWindowVisible(window))
+            {
+                ShowWindow(window, 4); // SW_SHOWNOACTIVATE
+                temporaryPlacement = Placement(window);
+            }
+            var nav = Navigation(AutomationElement.FromHandle(window));
+            for (var attempt = 0; nav.Length == 0 && attempt < 12 && WaitReason() is null; attempt++)
+            {
+                StopWait(stop, 150);
+                nav = Navigation(AutomationElement.FromHandle(window));
+            }
+            if (saved is { } original)
+            {
+                var prior = SelectedTab(nav);
+                if (prior is null) return Unavailable("暂时无法确认爆米花原标签页，稍后读取。");
+                saved = original with { Tab = prior };
+            }
+            var recent = nav.SingleOrDefault(tab => tab.Current.Name == "最近观看");
+            if (recent is null || Selection(recent) is not { } selector)
+                return Unavailable("找不到最近观看入口。", actionable: true);
+            recentTab = TabIdentity.From(recent);
+            if (WaitReason() is { } beforeChangingTab) return Unavailable(beforeChangingTab);
+            if (InspectClient().Activity != ClientActivity.Library)
+                return Unavailable("爆米花窗口有变化，稍后读取。");
+            if (!selector.Current.IsSelected)
+            {
+                changedTab = true;
+                selector.Select();
+            }
+            bool CanContinue() => WaitReason() is null && InspectClient().Activity == ClientActivity.Library;
             for (int i = 0; i < 20 && CanContinue(); i++)
             {
-                if (ReadPage(window, stop, CanContinue) is { Success: true } result && CanContinue()) return result;
+                if (ReadPage(window, stop, () => WaitReason() is null, MayRestoreView) is { Success: true } result
+                    && CanContinue()) return result;
                 StopWait(stop, 250);
             }
-            return WaitReason() is { } wait ? Unavailable(wait)
-                : Unavailable("最近观看未能在本轮加载完成。", actionable: true);
+            if (WaitReason() is { } wait) return Unavailable(wait);
+            return InspectClient().Activity == ClientActivity.Library
+                ? Unavailable("最近观看未能在本轮加载完成。", actionable: true)
+                : Unavailable("爆米花窗口有变化，稍后读取。");
         }
+
+        string? restoreIssue = null;
+        ReadResult read;
+        try { read = ReadTemporarily(); }
         finally
         {
-            if (window != IntPtr.Zero && CanRestore())
+            try
             {
-                try
-                {
-                    if (previousTab is not null && previousTab != "最近观看")
-                    {
-                        var prior = Navigation(AutomationElement.FromHandle(window))
-                            .FirstOrDefault(tab => tab.Current.Name == previousTab);
-                        if (prior is not null && Selection(prior) is { } selected && !selected.Current.IsSelected)
-                            selected.Select();
-                    }
-                    if (started) PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
-                    else if (wasMinimized) ShowWindow(window, 7);
-                    else if (wasHidden) ShowWindow(window, 0);
-                    if (previousForeground != IntPtr.Zero && GetForegroundWindow() == window && previousForeground != window)
-                        SetForegroundWindow(previousForeground);
-                }
-                catch (Exception e) when (e is ElementNotAvailableException or InvalidOperationException or COMException) { }
+                if (launched is not null)
+                    restoreIssue = CloseLaunched(launched, previousForeground, initialInput);
+                else if (saved is { } original && MayRestoreView())
+                    restoreIssue = RestoreWindow(window, original, changedTab ? recentTab : null);
+            }
+            catch (Exception e) when (e is ElementNotAvailableException or InvalidOperationException or COMException
+                or System.ComponentModel.Win32Exception)
+            {
+                restoreIssue = "爆米花原窗口状态暂时无法确认。";
+            }
+            finally
+            {
+                launched?.Dispose();
+                if (previousForeground != IntPtr.Zero && GetForegroundWindow() == window
+                    && previousForeground != window && LastInput() == initialInput)
+                    SetForegroundWindow(previousForeground);
             }
         }
+        return restoreIssue is null ? read : read with { Message = read.Message + " " + restoreIssue, ActionableFailure = true };
     }
 
     internal static string? AutoBlackWait(AutoBlackState state) => state switch
@@ -127,7 +184,8 @@ internal sealed class RecentReader(Func<string?> configuredExe)
         _ => "暂时无法确认 AutoBlack 的黑屏状态，等待下轮检查。"
     };
 
-    private static ReadResult? ReadPage(IntPtr window, CancellationToken stop, Func<bool> canRead, bool allowScroll = true)
+    private static ReadResult? ReadPage(IntPtr window, CancellationToken stop, Func<bool> canRead,
+        Func<bool> canRestore, bool allowScroll = true)
     {
         var root = AutomationElement.FromHandle(window);
         var nav = Navigation(root);
@@ -156,6 +214,8 @@ internal sealed class RecentReader(Func<string?> configuredExe)
             for (var page = 0; page < 60 && canRead(); page++)
             {
                 stop.ThrowIfCancellationRequested();
+                if (!nav.Any(item => item.Current.Name == "最近观看" && Selection(item)?.Current.IsSelected == true))
+                    return null;
                 ReadCards(grid, entries);
                 if (scroll?.Current.VerticallyScrollable != true) return Result(entries);
                 var position = scroll.Current.VerticalScrollPercent;
@@ -176,7 +236,7 @@ internal sealed class RecentReader(Func<string?> configuredExe)
         }
         finally
         {
-            if (canRead() && originalScroll >= 0 && scroll?.Current.VerticallyScrollable == true &&
+            if (canRestore() && originalScroll >= 0 && scroll?.Current.VerticallyScrollable == true &&
                 Math.Abs(scroll.Current.VerticalScrollPercent - originalScroll) > 0.001)
                 scroll.SetScrollPercent(ScrollPattern.NoScroll, originalScroll);
         }
@@ -215,26 +275,6 @@ internal sealed class RecentReader(Func<string?> configuredExe)
     private static SelectionItemPattern? Selection(AutomationElement element) =>
         element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var pattern) ? (SelectionItemPattern)pattern : null;
 
-    private static bool IsPlaybackWindow(IntPtr window)
-    {
-        var root = AutomationElement.FromHandle(window);
-        var nav = Navigation(root);
-        if (nav.Length == 0) return true;
-        foreach (var process in Process.GetProcessesByName(ProcessName))
-        {
-            using (process)
-            {
-                if (EnumWindows((candidate, _) =>
-                {
-                    GetWindowThreadProcessId(candidate, out var owner);
-                    return candidate == window || owner != process.Id || !IsWindowVisible(candidate) ||
-                        GetWindowTextLength(candidate) == 0;
-                }, IntPtr.Zero) == false) return true;
-            }
-        }
-        return false;
-    }
-
     private string? FindExecutable()
     {
         var configured = configuredExe();
@@ -272,27 +312,6 @@ internal sealed class RecentReader(Func<string?> configuredExe)
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Netease", ProcessName, ProcessName + ".exe"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", ProcessName, ProcessName + ".exe")
         }.FirstOrDefault(File.Exists);
-    }
-
-    private static IntPtr Window()
-    {
-        foreach (var process in Process.GetProcessesByName(ProcessName))
-        {
-            using (process)
-            {
-                if (process.MainWindowHandle != IntPtr.Zero) return process.MainWindowHandle;
-                var found = IntPtr.Zero;
-                EnumWindows((window, _) =>
-                {
-                    GetWindowThreadProcessId(window, out var owner);
-                    if (owner != process.Id || GetWindowTextLength(window) == 0) return true;
-                    found = window;
-                    return false;
-                }, IntPtr.Zero);
-                if (found != IntPtr.Zero) return found;
-            }
-        }
-        return IntPtr.Zero;
     }
 
     private static ReadResult Unavailable(string message, bool actionable = false) =>

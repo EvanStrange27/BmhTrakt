@@ -8,6 +8,7 @@ using System.Net.Http;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 
 namespace BmhTrakt;
@@ -86,6 +87,25 @@ internal sealed partial class TrayApp
         }));
         body.Children.Add(ui.Card(controls));
         var settings = new StackPanel();
+        settings.Children.Add(ui.Label("自动检查间隔（分钟）", muted: true));
+        var interval = ui.Input(scanMinutes.ToString(CultureInfo.InvariantCulture));
+        AutomationProperties.SetName(interval, "自动检查间隔（分钟）");
+        settings.Children.Add(interval);
+        var intervalStatus = ui.Label("", muted: true);
+        settings.Children.Add(ui.Button("保存检查间隔", (_, _) =>
+        {
+            if (!ScanSchedule.TryMinutes(interval.Text, out int value))
+            {
+                intervalStatus.Text = "请输入有效的正整数分钟。";
+                return;
+            }
+            store.Set(ScanSchedule.IntervalKey, value.ToString(CultureInfo.InvariantCulture));
+            scanMinutes = value;
+            interval.Text = value.ToString(CultureInfo.InvariantCulture);
+            ResetScanTimer();
+            intervalStatus.Text = $"已保存，每 {value} 分钟自动检查。";
+        }));
+        settings.Children.Add(intervalStatus);
         settings.Children.Add(ui.Label("爆米花客户端路径（可选）", muted: true));
         var exe = ui.Input(store.Get("bmh_exe") ?? "");
         sourcePath = exe;

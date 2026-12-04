@@ -21,14 +21,20 @@ internal sealed class SyncRunner(LocalStore store, RecentReader reader, TraktCli
     public bool Live { get => store.Get("live") == "1"; set => store.Set("live", value ? "1" : null); }
     public event Action? DraftsChanged;
 
-    public async Task<Preview?> RunAsync(bool manual, CancellationToken stop)
+    public async Task WaitUntilIdleAsync()
+    {
+        await gate.WaitAsync();
+        gate.Release();
+    }
+
+    public async Task<Preview?> RunAsync(ScanTrigger trigger, CancellationToken stop)
     {
         if (!await gate.WaitAsync(0, stop)) return null;
         var read = new ReadResult(false, "本轮失败", Array.Empty<RecentItem>());
         var live = Live;
         try
         {
-            read = await Task.Run(() => reader.Read(manual, stop), stop);
+            read = await Task.Run(() => reader.Read(trigger, stop), stop);
             var changes = new List<Change>();
             var note = read.Message;
             var now = DateTimeOffset.UtcNow;

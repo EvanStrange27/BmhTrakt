@@ -71,6 +71,42 @@ Check(RecentReader.AutoBlackWait(AutoBlackState.Black) is null &&
     RecentReader.AutoBlackWait(AutoBlackState.Bright) is not null &&
     RecentReader.AutoBlackWait(AutoBlackState.Unavailable) is not null, "automatic recovery requires a confirmed AutoBlack blackout");
 
+var schedule = new ScanSchedule();
+Check(ScanSchedule.DefaultMinutes == 60 && ScanSchedule.TryMinutes(" 45 ", out var minutes) && minutes == 45
+    && new[] { "", "0", "-1", "1.5", "2147483648" }.All(value => !ScanSchedule.TryMinutes(value, out _)),
+    "scan interval defaults to an hour and only accepts positive whole minutes");
+schedule.ResetInterval(60, 1_000);
+Check(!schedule.TakeScheduled(60, 3_600_999) && schedule.TakeScheduled(60, 3_601_000),
+    "default schedule waits a full hour");
+schedule.ResetInterval(1, 4_000_000);
+Check(!schedule.TakeScheduled(1, 4_059_999) && schedule.TakeScheduled(1, 4_060_000),
+    "saving replaces the prior deadline immediately");
+schedule.ResetInterval(int.MaxValue, 5_000_000);
+Check(schedule.UntilScheduled(5_000_000) == TimeSpan.FromHours(12) && !schedule.TakeScheduled(int.MaxValue, 5_000_001),
+    "large intervals stay representable without overflowing the WPF timer");
+schedule.Observe(ClientActivity.Library, 0);
+Check(!schedule.HasPlaybackRequest, "seeing the library without previous playback does not request a scan");
+schedule.Observe(ClientActivity.Playing, 100);
+schedule.Observe(ClientActivity.Playing, 200);
+schedule.Observe(ClientActivity.Unknown, 300);
+Check(!schedule.HasPlaybackRequest, "continued playback and uncertain window transitions do not enter the queue");
+schedule.Observe(ClientActivity.Library, 400);
+schedule.Observe(ClientActivity.Library, 500);
+Check(schedule.ReadyPlayback(ClientActivity.Library, 2_399) is null &&
+    schedule.ReadyPlayback(ClientActivity.Library, 2_400) == 1 &&
+    schedule.ReadyPlayback(ClientActivity.Unknown, 2_500) is null, "exit waits two seconds and repeated events share a request");
+schedule.Observe(ClientActivity.Playing, 2_600);
+Check(schedule.ReadyPlayback(ClientActivity.Playing, 2_800) is null, "new playback defers the previous request");
+schedule.Observe(ClientActivity.Closed, 3_000);
+schedule.FinishPlayback(1, 4_000, true, false);
+Check(schedule.ReadyPlayback(ClientActivity.Closed, 5_000) == 2,
+    "client exit during an older scan stays queued even when that scan succeeds");
+schedule.FinishPlayback(2, 5_000, false, false);
+Check(schedule.ReadyPlayback(ClientActivity.Closed, 6_999) is null &&
+    schedule.ReadyPlayback(ClientActivity.Closed, 7_000) == 2, "a deferred read stays queued for a later attempt");
+schedule.FinishPlayback(2, 7_000, true, false);
+Check(!schedule.HasPlaybackRequest, "successful read clears the matching playback request");
+
 var database = Path.GetTempFileName();
 var unlinkedEpisode = new RecentItem("Pending show", null, 1, 2, 45);
 var unlinkedMovie = new RecentItem("Pending film", 2026, null, null, 90);
@@ -78,6 +114,7 @@ try
 {
     using (var store = new LocalStore(database))
     {
+        store.Set(ScanSchedule.IntervalKey, "45");
         var matches = new PendingMatches(store);
         matches.Observe([unlinkedEpisode, unlinkedMovie], [unlinkedEpisode, unlinkedMovie]);
         var newMatches = matches.Read().Where(match => !match.Notified).ToArray();
@@ -105,6 +142,8 @@ try
     }
 
     using var resumed = new LocalStore(database);
+    Check(ScanSchedule.TryMinutes(resumed.Get(ScanSchedule.IntervalKey), out int restoredInterval) && restoredInterval == 45,
+        "custom scan interval survives reopening the settings database");
     var restoredMatches = new PendingMatches(resumed);
     Check(restoredMatches.Read().Length == 2 && restoredMatches.Read().All(match => match.Notified),
         "pending items and notification state survive application restart and a temporarily absent card");
