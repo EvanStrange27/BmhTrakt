@@ -266,6 +266,7 @@ finally
     foreach (var suffix in new[] { "", "-wal", "-shm" })
         if (File.Exists(database + suffix)) File.Delete(database + suffix);
 }
+ImdbVerificationChecks.Run(Check);
 await RatingBrowserChecks.RunAsync(Check);
 await RatingWindowChecks.RunAsync(Check);
 Console.WriteLine($"{checks} BmhTrakt checks passed.");

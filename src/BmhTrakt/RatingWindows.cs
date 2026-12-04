@@ -40,8 +40,8 @@ internal sealed partial class TrayApp
             {
                 var card = new StackPanel();
                 card.Children.Add(ui.Label(draft.Media.Label, 17));
-                var status = string.Join(" · ", RatingSites.For(draft.Media.Kind).Select(s =>
-                    s.Name() + (draft.Published(s) ? " 已提交" : " 待提交")));
+                var status = string.Join(" · ", RatingSites.For(draft.Media.Kind).Select(s => s.Name() + " " +
+                    (draft.Published(s) ? "已提交" : s == RatingSite.Imdb ? draft.ImdbCheck?.Label ?? "待提交" : "待提交")));
                 card.Children.Add(ui.Label(draft.Stars is int stars ? $"{stars}/10 · {status}" : "尚未评分", muted: true));
                 card.Children.Add(ui.Button("打开评分", (_, _) =>
                 {
@@ -140,14 +140,25 @@ internal sealed partial class TrayApp
 
         submit.Click += async (_, _) => await SubmitAsync();
         ratingWindows.Add(key, window);
+        bool closed = false;
+        void OnRatingChanged() => window.Dispatcher.InvokeAsync(() => { if (!closed) Refresh(); }, DispatcherPriority.DataBind);
+        store.RatingsChanged += OnRatingChanged;
         window.Closed += (_, _) =>
         {
+            closed = true;
+            store.RatingsChanged -= OnRatingChanged;
             lifetime.Cancel();
             lifetime.Dispose();
             ratingWindows.Remove(key);
         };
         void Refresh()
         {
+            if (store.CurrentAccount != account)
+            {
+                form.IsEnabled = save.IsEnabled = submit.IsEnabled = false;
+                summary.Text = "Trakt 账号已切换，请重新打开评分。";
+                return;
+            }
             for (int i = 0; i < stars.Children.Count; i++)
             {
                 var choice = (Button)stars.Children[i];
@@ -161,10 +172,17 @@ internal sealed partial class TrayApp
             {
                 var scale = site == RatingSite.Douban ? 5 : 10;
                 var platformScore = selection is int value ? $"{site.Stars(value)}/{scale}  ·  " : "";
-                labels[site].Text = platformScore + (current.Published(site) ? "已提交" : messages.GetValueOrDefault(site, "待提交"));
+                var pending = site == RatingSite.Imdb ? current.ImdbCheck?.Label : null;
+                labels[site].Text = platformScore + (current.Published(site) ? "已提交" : messages.GetValueOrDefault(site) ?? pending ?? "待提交");
             }
             bool allDone = current.FullyPublished();
             submit.Content = busy ? "正在提交…" : allDone ? "已提交" : targets.Any(current.Published) ? "提交剩余平台" : "提交评分";
+            if (!busy && current.ImdbCheck is { } check)
+            {
+                submit.Content = check.CanSubmit ? check.Status == "different" ? $"将 IMDb 评分改为 {selection} 星" : "重新提交评分" :
+                    targets.Any(site => site != RatingSite.Imdb && !current.Published(site)) ? "核对 IMDb 并提交其余平台" : "核对 IMDb 评分";
+            }
+            if (allDone) summary.Text = "评分已提交到所有目标平台。";
             submit.IsEnabled = !busy && selection.HasValue && !allDone;
             form.IsEnabled = save.IsEnabled = !busy;
         }
@@ -209,7 +227,16 @@ internal sealed partial class TrayApp
                         try
                         {
                             CheckDraft();
-                            messages[site] = "正在核对条目和评分…";
+                            var attempt = store.FindDraft(key)!;
+                            if (site == RatingSite.Imdb && attempt.ImdbCheck is { CanSubmit: false })
+                            {
+                                messages[site] = "正在核对已有 IMDb 评分…";
+                                Refresh();
+                                await VerifyImdbDraftAsync(attempt, account, window, stop);
+                                messages.Remove(site);
+                                continue;
+                            }
+                            messages[site] = site == RatingSite.Imdb ? "正在打开 IMDb 评分…" : "正在核对条目和评分…";
                             Refresh();
                             var imdb = store.Get("imdb:" + key) ?? media.Imdb;
                             var known = site == RatingSite.Imdb ? RatingSites.ImdbTitle(imdb) : draft.DoubanUrl;
@@ -219,13 +246,27 @@ internal sealed partial class TrayApp
                             CheckDraft();
                             if (site == RatingSite.Imdb) store.Set("imdb:" + key, new Uri(target).Segments[^1].Trim('/'));
                             else store.SaveDraft(store.FindDraft(key)! with { DoubanUrl = target });
-                            await WebRatings.PublishAsync(browser, site, target, site.Stars(score), draft.Comment, CheckDraft, stop);
-                            store.ConfirmWebRating(draft, site, target, account);
-                            SaveService(site.Name(), new("可达", "应用内已登录", DateTimeOffset.Now));
+                            var result = await WebRatings.PublishAsync(browser, site, target, site.Stars(score), draft.Comment, CheckDraft, stop,
+                                beforeImdbSend: viewer =>
+                                {
+                                    var check = new ImdbCheck(target, viewer, DateTimeOffset.UtcNow.AddSeconds(8), Guid.NewGuid());
+                                    if (!store.UpdateImdbCheck(attempt, target, account, check))
+                                        throw new InvalidOperationException("评分或条目已变更，请重新打开。");
+                                    attempt = attempt with { ImdbCheck = check };
+                                    messages.Remove(site);
+                                }, receiptLifetime: exit.Token);
+                            messages.Remove(site);
+                            if (result.State == "saved")
+                            {
+                                store.ConfirmWebRating(attempt, site, target, account);
+                                SaveService(site.Name(), new("可达", "应用内已登录", DateTimeOffset.Now));
+                            }
+                            else if (attempt.ImdbCheck is { } check && result.State is "rejected" or "login" or "challenge")
+                                store.UpdateImdbCheck(attempt, target, account, check with { Status = result.State });
                         }
                         catch (Exception error) when (!stop.IsCancellationRequested)
                         {
-                            messages[site] = error is TimeoutException ? "连接超时，可重试" : error.Message;
+                            messages[site] = error is TimeoutException ? $"打开{site.Name()} 页面超时，可重试" : error.Message;
                             if (error is RatingMatchPendingException && store.CurrentAccount == account)
                                 NotifyRatingMatch(site, media, account);
                         }
@@ -242,8 +283,9 @@ internal sealed partial class TrayApp
                     messages[RatingSite.Trakt] = delivery.Message ?? "等待 Trakt 确认";
                 }
                 await Task.WhenAll(PublishTraktAsync(), PublishWebAsync());
-                summary.Text = (store.FindDraft(key) ?? draft).FullyPublished()
-                    ? "评分已提交到所有目标平台。" : "草稿已保存，可重试尚未完成的平台。";
+                var latest = store.FindDraft(key) ?? draft;
+                summary.Text = latest.FullyPublished() ? "评分已提交到所有目标平台。" :
+                    latest.ImdbCheck is { CanSubmit: false } ? "可以关闭窗口，IMDb 评分会在后台继续核对。" : "草稿已保存，可重试尚未完成的平台。";
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             catch (Exception error) { summary.Text = error.Message; }

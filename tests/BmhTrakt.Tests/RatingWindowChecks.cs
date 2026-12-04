@@ -45,6 +45,18 @@ internal static class RatingWindowChecks
                             $"{kind} preview mode saves the single input without publishing");
                         window.Close();
                     }
+                    var target = RatingSites.ImdbTitle("tt0000023")!;
+                    var waiting = new Draft(new(Kind.Episode, 23, "Test episode", Season: 1, Episode: 3, Imdb: "tt0000023"),
+                        Stars: 8, State: "pending", TraktDone: true, ImdbCheck: new(target, "ur0000123", DateTimeOffset.UtcNow, Guid.NewGuid()));
+                    store.SaveDraft(waiting);
+                    var pendingWindow = app.CreateRatingWindow(waiting);
+                    var review = Children(pendingWindow).OfType<Button>().Single(b => Equals(b.Content, "核对 IMDb 评分"));
+                    check(review.IsEnabled && Children(pendingWindow).OfType<TextBlock>().Any(t => t.Text.Contains("已发送，待 IMDb 确认")),
+                        "a reopened uncertain rating offers a read-only check");
+                    store.UpdateImdbCheck(waiting, target, null, null, confirmed: true);
+                    pendingWindow.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                    check(!review.IsEnabled && Equals(review.Content, "已提交"), "background confirmation refreshes the open editor");
+                    pendingWindow.Close();
                 }
                 finally { app.Shutdown(); Dispatcher.CurrentDispatcher.InvokeShutdown(); }
                 result.TrySetResult();

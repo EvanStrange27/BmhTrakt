@@ -7,6 +7,22 @@ namespace BmhTrakt;
 
 internal enum RatingSite { Trakt, Imdb, Douban }
 
+internal sealed record ImdbCheck(string Target, string? Viewer, DateTimeOffset Due, Guid Attempt,
+    bool Legacy = false, int Tries = 0, string Status = "waiting", int? WebsiteStars = null)
+{
+    public bool CanSubmit => Status is "different" or "unrated" or "rejected";
+    public string Label => Status switch
+    {
+        "different" => $"IMDb 当前为 {WebsiteStars} 分",
+        "unrated" => "IMDb 显示尚未评分",
+        "rejected" => "IMDb 未接受提交，可重试",
+        "login" => "请登录 IMDb 后核对",
+        "challenge" => "请完成 IMDb 的访问验证",
+        "viewer" => "请切回提交时的 IMDb 账号",
+        _ => Legacy ? "等待核对已有评分" : "已发送，待 IMDb 确认"
+    };
+}
+
 internal static class RatingSites
 {
     public static IReadOnlyList<RatingSite> For(Kind kind) => kind switch
@@ -41,6 +57,7 @@ internal static class RatingSites
             SyncRules.DoubanStars(draft.Stars.Value) == SyncRules.DoubanStars(score.Value);
         return draft with { Stars = score, Comment = comment, State = "pending",
             TraktDone = draft.TraktDone && sameStars, ImdbDone = draft.ImdbDone && sameStars,
+            ImdbCheck = sameStars ? draft.ImdbCheck : null,
             DoubanDone = draft.DoubanDone && sameDoubanStars && draft.Comment.Trim() == comment };
     }
 

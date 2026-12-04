@@ -51,6 +51,8 @@ internal static class RatingBrowserChecks
     {
         using var imdb = new SiteBrowser(RatingSite.Imdb, profile: profile);
         using var douban = new SiteBrowser(RatingSite.Douban, profile: profile);
+        int imdbTitleLoads = 0;
+        int ratingPosts = 0;
         foreach (var web in new[] { imdb, douban })
         {
             await web.StartAsync(stop);
@@ -58,6 +60,15 @@ internal static class RatingBrowserChecks
             web.Core.WebResourceRequested += (_, args) =>
             {
                 var url = new Uri(args.Request.Uri);
+                if (url.GetLeftPart(UriPartial.Path) == Imdb) imdbTitleLoads++;
+                if (url.Host == "www.imdb.com" && url.AbsolutePath == "/graphql")
+                {
+                    ratingPosts++;
+                    const string vote = """{"data":{"rateTitle":{"title":{"id":"tt0000999","userRating":{"value":6}}}}}""";
+                    args.Response = web.Core.Environment.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes(vote)),
+                        200, "OK", "Content-Type: application/json\r\nCache-Control: no-store");
+                    return;
+                }
                 var body = url.Host switch
                 {
                     "search.douban.com" => """<div class="item-root"><a class="title-text" href="https://movie.douban.com/subject/10001/">Film</a></div>""",
@@ -67,6 +78,7 @@ internal static class RatingBrowserChecks
                     "www.imdb.com" when url.AbsolutePath == "/registration/signin/" =>
                         """<nav><a class="imdb-header__signin-text" href="/registration/signin/">Sign in</a></nav>""",
                     "www.imdb.com" when url.AbsolutePath == "/user/ur0000999/" => "<main><h1>Public profile</h1></main>",
+                    "www.imdb.com" when url.AbsolutePath == "/list/ratings/" || url.AbsolutePath == "/title/tt0000010/episodes/" => ImdbCards,
                     "www.imdb.com" => ImdbPage,
                     _ => ""
                 };
@@ -86,7 +98,8 @@ internal static class RatingBrowserChecks
         check((await douban.ReadAsync("identify", stop, target, expectedImdb: "tt1234567")).State == "ambiguous",
             "a single search result with the wrong IMDb ID does not qualify");
         const string comment = "九星！\n\"引号\" </script> & emoji 🎬";
-        await WebRatings.PublishAsync(imdb, RatingSite.Imdb, Imdb, 9, comment, () => { }, stop);
+        var result = await WebRatings.PublishAsync(imdb, RatingSite.Imdb, Imdb, 9, comment, () => { }, stop);
+        check(result.State == "saved" && imdbTitleLoads == 1, "an explicit IMDb save notice completes without reloading the title");
         await WebRatings.PublishAsync(douban, RatingSite.Douban, Douban, RatingSite.Douban.Stars(9), comment, () => { }, stop);
         async Task<string?> Read(SiteBrowser web, string key) =>
             JsonSerializer.Deserialize<string>(await web.Core.ExecuteScriptAsync("localStorage.getItem(" + JsonSerializer.Serialize(key) + ")"));
@@ -103,14 +116,43 @@ internal static class RatingBrowserChecks
         await WebRatings.PublishAsync(douban, RatingSite.Douban, Douban, 4, "", () => { }, stop);
         check(await Read(douban, "comment") == comment && await Read(douban, "score") == "4", "stars alone preserve a previous Douban comment");
         await imdb.Core.ExecuteScriptAsync("localStorage.setItem('reject','1')");
-        bool rejected = false;
-        try { await WebRatings.PublishAsync(imdb, RatingSite.Imdb, Imdb, 7, "", () => { }, stop); }
-        catch (InvalidOperationException) { rejected = true; }
-        check(rejected && await Read(imdb, "score") == "10", "an optimistic update rejected by the server is never acknowledged");
+        var rejected = await WebRatings.PublishAsync(imdb, RatingSite.Imdb, Imdb, 7, "", () => { }, stop);
+        check(rejected.State == "rejected" && await Read(imdb, "score") == "10", "an optimistic update rejected by the server is never acknowledged");
+        await imdb.Core.ExecuteScriptAsync("localStorage.removeItem('reject'); localStorage.setItem('silent','1')");
+        var pending = await WebRatings.PublishAsync(imdb, RatingSite.Imdb, Imdb, 8, "", () => { }, stop);
+        check(pending.State == "pending", "a click and an optimistic score alone cannot confirm an IMDb rating");
+        var checkDraft = new Draft(movie, Stars: 8, ImdbCheck: new(Imdb, "ur0000999", DateTimeOffset.UtcNow, Guid.NewGuid()));
+        var writes = await Read(imdb, "writes");
+        var confirmed = await WebRatings.VerifyImdbAsync(imdb, checkDraft, false, stop);
+        check(confirmed == new PageReply("score", "8") && await Read(imdb, "writes") == writes, "the later check reads the personal score without voting again");
+        await imdb.Core.ExecuteScriptAsync("localStorage.setItem('network','1')");
+        using var editor = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        string? submitter = null;
+        var loadsBeforeVote = imdbTitleLoads;
+        var network = await WebRatings.PublishAsync(imdb, RatingSite.Imdb, Imdb, 6, "", () => { }, editor.Token,
+            viewer => { submitter = viewer; editor.Cancel(); }, receiptLifetime: stop);
+        check(network.State == "saved" && submitter == "ur0000999" && imdbTitleLoads == loadsBeforeVote + 1,
+            $"the website's response confirms the exact vote after the editor closes (result {network.State}, viewer matched {submitter == "ur0000999"}, loads {imdbTitleLoads - loadsBeforeVote}, requests {ratingPosts})");
+        var wrongViewer = checkDraft with { ImdbCheck = checkDraft.ImdbCheck! with { Viewer = "ur7777777" } };
+        check((await WebRatings.VerifyImdbAsync(imdb, wrongViewer, false, stop)).State == "viewer", "a different IMDb account cannot confirm the vote");
+        foreach (var (url, operation) in new[] { ("https://www.imdb.com/list/ratings/", "list"), ("https://www.imdb.com/title/tt0000010/episodes/", "personal") })
+        {
+            await imdb.VisitAsync(url, stop);
+            check(await imdb.ReadAsync(operation, stop, Imdb) == new PageReply("score", "8"), "the exact episode card supplies its personal rating");
+            check((await imdb.ReadAsync(operation, stop, "https://www.imdb.com/title/tt0000002/")).State == "wait",
+                "a neighbour's personal rating and a matching public average do not qualify");
+        }
+        var request = JsonDocument.Parse("""{"operationName":"RateTitle","variables":{"input":{"titleId":"tt0000999","rating":8}}}""").RootElement;
+        var accepted = JsonDocument.Parse("""{"data":{"rateTitle":{"rating":{"value":8}}}}""").RootElement;
+        check(ImdbReceipt.Interpret(request, accepted, "tt0000999", 8, 200)?.State == "saved" &&
+            ImdbReceipt.Interpret(request, accepted, "tt0000888", 8, 200) is null, "a rating response is bound to the exact submitted title and score");
+        var error = JsonDocument.Parse("""{"errors":[{"message":"Voting was rejected"}]}""").RootElement;
+        check(ImdbReceipt.Interpret(request, error, "tt0000999", 8, 200)?.State == "rejected" &&
+            ImdbReceipt.Interpret(request, accepted, "tt0000999", 8, 503) is null, "a bare HTTP success or failed transport cannot certify the vote");
     }
 
     private const string ImdbPage = """
-        <!doctype html><meta charset="utf-8"><header><button class="imdb-header__account-toggle">Profile</button></header>
+        <!doctype html><meta charset="utf-8"><header><button class="imdb-header__account-toggle--logged-in">Profile</button><a href="/user/ur0000999/">Your profile</a></header>
         <main><h1>Film</h1><div data-testid="hero-rating-bar__user-rating"><button id="personal"></button></div></main>
         <script>
         personal.textContent = localStorage.score ? localStorage.score + '/10' : 'Rate';
@@ -124,10 +166,22 @@ internal static class RatingBrowserChecks
           }
           const submit = document.createElement('button'); submit.className = 'ipc-rating-prompt__rate-button';
           submit.onclick = () => { if (!localStorage.reject) localStorage.score=picked;
-            localStorage.writes = Number(localStorage.writes||0)+1; personal.textContent=picked+'/10'; dialog.remove(); };
+            localStorage.writes = Number(localStorage.writes||0)+1; personal.textContent=picked+'/10'; dialog.remove();
+            if (localStorage.network) fetch('/graphql', {method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({operationName:'RateTitle',variables:{input:{titleId:'tt0000999',rating:Number(picked)}}})})
+              .then(response=>response.json()).then(data=>{ localStorage.score=data.data.rateTitle.title.userRating.value; });
+            if (!localStorage.silent) { const notice=document.createElement('div'); notice.setAttribute('role','status');
+              notice.textContent=localStorage.reject ? 'Unable to save rating' : 'Your rating has been saved'; document.body.append(notice); } };
           dialog.append(bar,submit); document.body.append(dialog);
         };
         </script>
+        """;
+
+    private const string ImdbCards = """
+        <!doctype html><header><button class="imdb-header__account-toggle--logged-in">Profile</button><a href="/user/ur0000999/">Your profile</a></header>
+        <main><article><a href="/title/tt0000001/">First episode</a><span>Your rating: 10</span></article>
+        <article><a href="/title/tt0000002/">Second episode</a><span class="ipc-rating-star--imdb">8</span></article>
+        <article><a href="/title/tt0000999/">Target episode</a><span>Your rating: 8</span></article></main>
         """;
 
     private const string DoubanPage = """

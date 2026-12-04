@@ -123,6 +123,8 @@ internal sealed partial class TrayApp : Application
         tray.DoubleClick += (_, _) => ShowInbox();
         tray.Visible = true;
         ResetScanTimer();
+        store.RatingsChanged += WakeImdbChecks;
+        imdbWorker = RunImdbChecksAsync(exit.Token);
         playback = new PlaybackMonitor(Dispatcher, OnPlaybackObservation, () => schedule.HasPlaybackRequest);
         if (args.Data is AppNotificationActivatedEventArgs opening) DispatchNotification(opening.Argument);
         else if (e.Args.Contains("--settings", StringComparer.Ordinal)) ShowPanel(false);
@@ -279,6 +281,8 @@ internal sealed partial class TrayApp : Application
         playback = null;
         exit.Cancel();
         await runner.WaitUntilIdleAsync();
+        if (imdbWorker is not null)
+            try { await imdbWorker; } catch (OperationCanceledException) { }
         Shutdown();
     }
 
@@ -286,6 +290,7 @@ internal sealed partial class TrayApp : Application
     {
         stopping = true;
         timer.Stop();
+        store.RatingsChanged -= WakeImdbChecks;
         playback?.Dispose();
         exit.Cancel();
         tray.Visible = false;

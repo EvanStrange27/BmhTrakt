@@ -32,6 +32,7 @@ internal sealed class SiteBrowser : IDisposable
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal CoreWebView2 Core => view.CoreWebView2;
     public string Url => Core.Source;
+    internal SiteBrowser SameProfile() => new(site, profile: view.CreationProperties.UserDataFolder);
 
     public SiteBrowser(RatingSite site, Window? owner = null, string? profile = null)
     {
@@ -144,12 +145,16 @@ internal sealed class SiteBrowser : IDisposable
     private static bool IsWebUrl(string url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
         uri.Scheme == "https" && uri.UserInfo.Length == 0;
 
-    public async Task VisitAsync(string url, CancellationToken stop)
+    public async Task VisitAsync(string url, CancellationToken stop, bool readWhileLoading = false)
     {
         stop.ThrowIfCancellationRequested();
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ulong? navigation = null;
         void Start(object? _, CoreWebView2NavigationStartingEventArgs args) => navigation = args.NavigationId;
+        void Content(object? _, CoreWebView2ContentLoadingEventArgs args)
+        {
+            if (args.NavigationId == navigation && !args.IsErrorPage) ready.TrySetResult();
+        }
         void Finish(object? _, CoreWebView2NavigationCompletedEventArgs args)
         {
             if (args.NavigationId != navigation || args.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
@@ -158,6 +163,7 @@ internal sealed class SiteBrowser : IDisposable
             else ready.TrySetResult();
         }
         Core.NavigationStarting += Start;
+        if (readWhileLoading) Core.ContentLoading += Content;
         Core.NavigationCompleted += Finish;
         try
         {
@@ -167,6 +173,7 @@ internal sealed class SiteBrowser : IDisposable
         finally
         {
             Core.NavigationStarting -= Start;
+            if (readWhileLoading) Core.ContentLoading -= Content;
             Core.NavigationCompleted -= Finish;
         }
     }
@@ -175,7 +182,7 @@ internal sealed class SiteBrowser : IDisposable
         int stars = 0, string comment = "", string? expectedImdb = null)
     {
         stop.ThrowIfCancellationRequested();
-        if (target is not null && site.Subject(Url) != target)
+        if (target is not null && !(site == RatingSite.Imdb && operation is "personal" or "list") && site.Subject(Url) != target)
             return await ReadAsync("account", stop) switch
             {
                 { State: "signedOut" } => new("login"),

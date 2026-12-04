@@ -47,7 +47,7 @@ internal sealed partial class TrayApp
         controls.Children.Add(syncRow);
         var liveToggle = new CheckBox { Content = "启用实际 Trakt 同步和评分通知", IsChecked = runner.Live,
             Foreground = ui.Text, Margin = new Thickness(0, 6, 0, 5) };
-        liveToggle.Checked += (_, _) => runner.Live = true;
+        liveToggle.Checked += (_, _) => { runner.Live = true; WakeImdbChecks(); };
         liveToggle.Unchecked += (_, _) => runner.Live = false;
         controls.Children.Add(liveToggle);
         scanStatus = ui.Label(lastScanMessage ?? "默认使用预览模式。", muted: true);

@@ -37,6 +37,8 @@ Choose a single score from **1 to 10**. The app uses the score for each destinat
 
 Each completed movie, episode and season gets its own invitation, including episodes marked watched when you advance. A season finale produces two invitations. Open **待评分** for pending ratings. Once all destinations confirm submission, the entry leaves the list. A partially submitted rating can be retried at the remaining sites. Uncertain matches, authorization problems, repeated sync failures and recovery also appear as Windows notifications.
 
+IMDb confirms a vote as soon as its rating response or on-page confirmation arrives. If confirmation takes longer, you can close the form. The tray checks your personal score in the background and resumes after a restart. It can read the title, episode card or **Your Ratings**. **核对 IMDb 评分** checks an existing vote. If IMDb shows a different score, the form shows that score and lets you decide whether to replace it. The update also checks previously attempted ratings that still have a saved IMDb target.
+
 ## Data on your PC
 
 The per-user SQLite file at `%LOCALAPPDATA%\BmhTrakt\state.sqlite` holds preferences, the baseline, pending changes and rating drafts. Windows protects Trakt tokens for the current user. Embedded browser sessions live in `%LOCALAPPDATA%\BmhTrakt\WebProfiles`. The installer uses the separate `BmhTrakt.Desktop` application directory. Release downloads contain the application and its dependencies.

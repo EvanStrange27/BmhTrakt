@@ -34,6 +34,7 @@ internal sealed class LocalStore : IDisposable
             );
             """;
         schema.ExecuteNonQuery();
+        MigrateImdbChecks();
     }
 
     private SqliteCommand Command(string sql, SqliteTransaction? tx, params (string Name, object Value)[] values)
@@ -127,7 +128,7 @@ internal sealed class LocalStore : IDisposable
             if (authorization is not null) SetSetting("oauth", Protect(authorization), tx);
             tx.Commit();
         }
-        if (switched) RatingsChanged?.Invoke();
+        if (switched) { MigrateImdbChecks(); RatingsChanged?.Invoke(); }
     }
 
     public void SaveRound(IReadOnlyList<ListedItem>? snapshot, IReadOnlyList<Change> changes, DateTimeOffset now,
@@ -186,6 +187,41 @@ internal sealed class LocalStore : IDisposable
 
     public IReadOnlyList<Draft> ReadDrafts() { lock (gate) return Read<Draft>("SELECT payload FROM drafts ORDER BY rowid"); }
 
+    private void MigrateImdbChecks()
+    {
+        lock (gate)
+        {
+            // Earlier versions saved an IMDb mapping on a submission attempt. An ordinary saved draft has no such marker.
+            var old = Read<Draft>("""
+                SELECT d.payload FROM drafts d JOIN settings s ON s.key='imdb:' || d.key
+                WHERE json_type(d.payload,'$.ImdbCheck') IS NULL AND json_extract(d.payload,'$.ImdbDone')=0
+                    AND json_extract(d.payload,'$.Stars') BETWEEN 1 AND 10 AND json_extract(d.payload,'$.State')!='skipped'
+                """);
+            foreach (var draft in old)
+            {
+                var target = RatingSites.ImdbTitle(Get("imdb:" + draft.Media.Key));
+                if (target is not null && draft.Media.Kind != Kind.Season)
+                    WriteDraft(draft with { ImdbCheck = new(target, null, DateTimeOffset.UtcNow, Guid.NewGuid(), Legacy: true) });
+            }
+        }
+    }
+
+    // Accept only the same attempt, account, title and score. A late check may overlap an edit or a new submission.
+    public bool UpdateImdbCheck(Draft expected, string target, string? account, ImdbCheck? next, bool confirmed = false)
+    {
+        lock (gate)
+        {
+            if (CurrentAccount != account || FindDraft(expected.Media.Key) is not { } current || current.ImdbDone ||
+                current.State == "skipped" || current.Stars is null || current.Stars != expected.Stars ||
+                (confirmed ? current.ImdbCheck?.Attempt != expected.ImdbCheck?.Attempt : current.ImdbCheck != expected.ImdbCheck) ||
+                RatingSites.ImdbTitle(Get("imdb:" + current.Media.Key) ?? current.Media.Imdb) != target)
+                return false;
+            WriteDraft(current with { ImdbDone = confirmed, ImdbCheck = next });
+        }
+        RatingsChanged?.Invoke();
+        return true;
+    }
+
     public Draft SaveRatingInput(Draft previous, int? stars, string comment, bool submit)
     {
         Draft draft;
@@ -209,15 +245,17 @@ internal sealed class LocalStore : IDisposable
 
     public void ConfirmWebRating(Draft submitted, RatingSite site, string target, string? account)
     {
+        if (site == RatingSite.Imdb)
+        {
+            UpdateImdbCheck(submitted, target, account, null, confirmed: true);
+            return;
+        }
         lock (gate)
         {
             if (CurrentAccount != account || FindDraft(submitted.Media.Key) is not { } latest ||
                 latest.Stars is not int stars || submitted.Stars is not int original ||
                 site.Stars(stars) != site.Stars(original)) return;
-            if (site == RatingSite.Imdb &&
-                RatingSites.ImdbTitle(Get("imdb:" + latest.Media.Key) ?? latest.Media.Imdb) == target)
-                WriteDraft(latest with { ImdbDone = true });
-            else if (site == RatingSite.Douban && latest.Comment == submitted.Comment &&
+            if (site == RatingSite.Douban && latest.Comment == submitted.Comment &&
                 site.Subject(latest.DoubanUrl) == target)
                 WriteDraft(latest with { DoubanDone = true });
             else return;
