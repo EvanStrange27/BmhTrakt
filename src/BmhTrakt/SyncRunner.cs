@@ -59,12 +59,13 @@ internal sealed class SyncRunner(LocalStore store, RecentReader reader, TraktCli
                     var delta = hasSnapshot && prior is not null
                         ? SyncRules.Compare(prior, catalog.Items, catalog.Shows, round.At) : Array.Empty<Change>();
                     changes.AddRange(delta);
-                    if (live) store.SaveRound(hasSnapshot ? catalog.Items : null, delta, round.At, rounds.Skip(i + 1).ToArray());
-                    else if (hasSnapshot) store.SetJson(key, catalog.Items);
-                    if (hasSnapshot)
+                    var snapshot = hasSnapshot ? SyncRules.NextBaseline(prior, catalog.Items) : null;
+                    if (live) store.SaveRound(snapshot, delta, round.At, rounds.Skip(i + 1).ToArray());
+                    else if (snapshot is not null) store.SetJson(key, snapshot);
+                    if (snapshot is not null)
                     {
                         if (prior is null) note += " 已建立基线。";
-                        prior = catalog.Items;
+                        prior = snapshot;
                     }
                 }
             }

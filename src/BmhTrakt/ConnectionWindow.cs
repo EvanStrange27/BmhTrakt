@@ -194,7 +194,7 @@ internal sealed partial class TrayApp
         if (latest.Changes.Count > 0)
         {
             lines.AddRange(latest.Changes.Select(change => $"{change.Media.Label} · " +
-                (change.Watched ? change.Inferred ? "跳集补记已看" : "已看" : $"续播 {change.Progress:0.#}%")));
+                (change.Watched ? change.Inferred ? "已开始后续集，补记已看" : "已看" : $"续播 {change.Progress:0.#}%")));
         }
         else if (latest.Read.Success)
         {

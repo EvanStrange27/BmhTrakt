@@ -19,7 +19,7 @@ To start the app when you sign in to Windows, enable **开机启动** in the tra
 | --- | --- |
 | Movie or ordinary episode | At least 85% |
 | Season finale, series finale or latest aired episode of an ongoing series | At least 70% |
-| Same show moves from episode 3 to 6 between checks | Mark episodes 3, 4 and 5 watched. Apply episode 6's own threshold. Cross-season jumps follow Trakt's regular episode order. |
+| A later episode of the same show has started | Moving from episode 3 to 4 marks episode 3 watched. Moving directly from 3 to 6 marks episodes 3, 4 and 5 watched. This follows Trakt's regular episode order across seasons. The new episode keeps its resume progress until it reaches its own threshold or you advance again. |
 
 The app checks Recent Watching every **60 minutes** by default. Change **自动检查间隔（分钟）** in the connections panel to any positive whole number of minutes. Saving the setting starts a new interval immediately. Scheduled checks try the background first and open or switch BaoMiHua only when the desktop is unlocked and AutoBlack covers **all** monitors. Progress displayed from another device follows the same rules.
 
@@ -35,7 +35,7 @@ Choose a single score from **1 to 10**. The app uses the score for each destinat
 | Episode | IMDb episode and Trakt episode |
 | Season | Trakt season and the corresponding Douban season entry |
 
-Each completed movie, episode and season gets its own invitation, including episodes inferred from a jump. A season finale produces two invitations. Open **待评分** for pending ratings. Once all destinations confirm submission, the entry leaves the list. A partially submitted rating can be retried at the remaining sites. Uncertain matches, authorization problems, repeated sync failures and recovery also appear as Windows notifications.
+Each completed movie, episode and season gets its own invitation, including episodes marked watched when you advance. A season finale produces two invitations. Open **待评分** for pending ratings. Once all destinations confirm submission, the entry leaves the list. A partially submitted rating can be retried at the remaining sites. Uncertain matches, authorization problems, repeated sync failures and recovery also appear as Windows notifications.
 
 ## Data on your PC
 

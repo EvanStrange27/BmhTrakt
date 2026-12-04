@@ -143,24 +143,39 @@ internal static class SyncRules
             if (item.Progress >= 1)
                 changes[media.Key] = new(media, item.Progress, item.Progress >= threshold);
         }
-        var oldHead = previous.Where(item => item.Media.ShowId.HasValue && item.Media.Season > 0)
-            .GroupBy(item => item.Media.ShowId!.Value).ToDictionary(group => group.Key, group => group.First());
-        foreach (var group in current.Where(item => item.Media.ShowId.HasValue && item.Media.Season > 0)
-                     .GroupBy(item => item.Media.ShowId!.Value))
+        var oldHeads = EpisodeHeads(previous);
+        foreach (var (showId, head) in EpisodeHeads(current))
         {
-            var head = group.First();
-            if (head.Progress <= 0 || !oldHead.TryGetValue(group.Key, out var former) ||
-                !catalogs.TryGetValue(group.Key, out var catalog)) continue;
+            if (head.Progress <= 0 || !oldHeads.TryGetValue(showId, out var former) ||
+                !catalogs.TryGetValue(showId, out var catalog)) continue;
             var aired = Aired(catalog, now);
             var start = Array.FindIndex(aired, media => media.Id == former.Media.Id);
             var end = Array.FindIndex(aired, media => media.Id == head.Media.Id);
-            if (start < 0 || end - start <= 1) continue;
+            if (start < 0 || end <= start) continue;
             foreach (var media in aired[start..end])
                 if (!changes.TryGetValue(media.Key, out var direct) || !direct.Watched)
                     changes[media.Key] = new(media, 100, true, true);
         }
         return changes.Values.ToArray();
     }
+
+    public static IReadOnlyList<ListedItem> NextBaseline(IReadOnlyList<ListedItem>? previous, IReadOnlyList<ListedItem> current)
+    {
+        if (previous is null) return current;
+        var oldHeads = EpisodeHeads(previous);
+        var held = new List<ListedItem>();
+        foreach (var (showId, head) in EpisodeHeads(current))
+        {
+            if (head.Progress > 0 || !oldHeads.TryGetValue(showId, out var former) || former.Progress <= 0) continue;
+            // A new card can appear at 0% before playback starts. Keep the last played episode first for this show.
+            held.Add(current.FirstOrDefault(item => item.Media.Key == former.Media.Key && item.Progress > 0) ?? former);
+        }
+        return held.Count == 0 ? current : held.Concat(current).DistinctBy(item => item.Media.Key).ToArray();
+    }
+
+    private static Dictionary<int, ListedItem> EpisodeHeads(IReadOnlyList<ListedItem> items) => items
+        .Where(item => item.Media.ShowId.HasValue && item.Media.Season > 0)
+        .GroupBy(item => item.Media.ShowId!.Value).ToDictionary(group => group.Key, group => group.First());
 
     private static Media[] Aired(ShowCatalog catalog, DateTimeOffset now) => catalog.Episodes
         .Where(episode => episode.Season > 0 && episode.Aired is { } date && date <= now)

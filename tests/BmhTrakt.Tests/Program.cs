@@ -48,7 +48,13 @@ Check(!Compare(five, 69.99).Single().Watched && Compare(five, 70).Single().Watch
 var jump = SyncRules.Compare([new(three, 42)], [new(six, 18), new(three, 42)], catalogs, now);
 Check(jump.Where(item => item.Watched).Select(item => item.Media.Id).Order().SequenceEqual([3, 4, 5]), "cross-season jump includes prior endpoint");
 Check(jump.Single(item => item.Media.Id == 6) is { Watched: false, Progress: 18 }, "new endpoint uses its progress");
-Check(SyncRules.Compare([new(three, 42)], [new(four, 18)], catalogs, now).Count == 1, "adjacent episodes use observed progress");
+var adjacent = SyncRules.Compare([new(three, 42)], [new(four, 18)], catalogs, now);
+Check(adjacent.Count == 2 && adjacent.Single(c => c.Media == three) is { Watched: true, Inferred: true } &&
+    adjacent.Single(c => c.Media == four) is { Watched: false, Progress: 18 }, "starting the next episode completes only the previous one");
+Check(SyncRules.Compare([new(three, 42)], [new(four, 0)], catalogs, now).Count == 0, "an unstarted next episode cannot complete the previous one");
+var directCompletions = SyncRules.Compare([new(three, 42)], [new(four, 85), new(three, 93)], catalogs, now);
+Check(directCompletions.Count == 2 && directCompletions.All(c => c.Watched && !c.Inferred),
+    "an observed completion takes precedence over an inferred one");
 Check(SyncRules.Compare([new(six, 30)], [new(three, 18)], catalogs, now).All(item => !item.Watched), "rewinding infers nothing");
 
 var (firstFailure, firstNotice, _) = new SyncIncident().Observe(SyncHealth.TransferFailure);
@@ -175,6 +181,43 @@ try
         "already-watched episode was skipped after history check");
     var pause = mock.Requests.Single(r => r.Path == "/scrobble/pause");
     Check(JsonDocument.Parse(pause.Body).RootElement.GetProperty("progress").GetDouble() == 18, "resume uses real percentage");
+
+    resumed.SetAccount("consecutive");
+    void ObserveEpisode(Media episode, double progress, int minute)
+    {
+        ListedItem[] current = [new(episode, progress)];
+        var previous = resumed.GetJson<List<ListedItem>>("baseline");
+        var at = now.AddMinutes(minute);
+        var delta = previous is null ? [] : SyncRules.Compare(previous, current, catalogs, at);
+        resumed.SaveRound(SyncRules.NextBaseline(previous, current), delta, at);
+    }
+    ObserveEpisode(three, 42, 0);
+    ObserveEpisode(four, 0, 1);
+    ObserveEpisode(four, 0, 2);
+    Check(resumed.Queue().Count == 0 && resumed.ReadDrafts().Count == 0,
+        "a next-up card at zero can persist across scans without completing an episode");
+    ObserveEpisode(four, 18, 20);
+    Check(resumed.FindDraft(three.Key) is { State: "new" }, "progress after a zero snapshot still completes the previous episode");
+    ObserveEpisode(five, 38, 40);
+    ObserveEpisode(five, 38, 41);
+    var sequentialJobs = resumed.Queue();
+    Check(sequentialJobs.Where(j => j.Action == "watch" && j.Inferred).Select(j => j.Media.Id).Order().SequenceEqual([3, 4]) &&
+        sequentialJobs.Single(j => j.Action == "pause") is { Media.Id: 5, Value: 38 } && sequentialJobs.Count == 3,
+        "checking between each episode retains both completions and only the current resume in the offline queue");
+    Check(resumed.ReadDrafts().Where(d => d.State == "new" && d.Stars is null).Select(d => d.Media.Id).Order().SequenceEqual([3, 4]),
+        "consecutive episodes each get one pending invitation");
+    foreach (var job in sequentialJobs)
+    {
+        await client.DeliverAsync(job, CancellationToken.None);
+        resumed.Sent(job);
+    }
+    ObserveEpisode(five, 38, 42);
+    Check(resumed.Queue().Count == 0 && resumed.ReadDrafts().Count == 2, "a repeat scan after sending does not recreate jobs or ratings");
+    ObserveEpisode(six, 12, 65);
+    Check(resumed.Queue().Count == 2 && resumed.FindDraft(five.Key) is { State: "new" } &&
+        resumed.FindDraft(season.Key) is { State: "new" } && resumed.FindDraft(six.Key) is null,
+        "advancing one episode across seasons invites ratings for the finale and its season");
+    resumed.SetAccount("one");
 
     resumed.SetSecret("oauth", JsonSerializer.Serialize(new TraktToken("expired", "refresh", DateTimeOffset.UtcNow.AddMinutes(-1))));
     Check(await client.CheckAccountAsync(CancellationToken.None) == "one",
