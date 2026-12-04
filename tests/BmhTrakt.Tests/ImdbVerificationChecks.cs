@@ -39,8 +39,8 @@ internal static class ImdbVerificationChecks
                 var retry = TrayApp.AfterImdbCheck(attempt, 9, new("unrated"), DateTimeOffset.UtcNow)!;
                 check(!retry.CanSubmit && retry.Due > attempt.Due && store.UpdateImdbCheck(pending, target, "test", retry),
                     "a fresh empty control leaves a sent rating in read-only verification");
-                check(TrayApp.AfterImdbCheck(retry, 9, new("score", "7"), retry.Due) is { CanSubmit: true, WebsiteStars: 7 } &&
-                    TrayApp.AfterImdbCheck(retry, 9, new("score", "9"), retry.Due) is null,
+                check(TrayApp.AfterImdbCheck(retry, 9, new("score", 7), retry.Due) is { CanSubmit: true, WebsiteStars: 7 } &&
+                    TrayApp.AfterImdbCheck(retry, 9, new("score", 9), retry.Due) is null,
                     "a confirmed difference needs an explicit resubmission and an equal score completes");
                 store.SetAccount("second");
                 check(!store.UpdateImdbCheck(pending, target, "test", null, true), "an IMDb receipt cannot cross a Trakt account switch");

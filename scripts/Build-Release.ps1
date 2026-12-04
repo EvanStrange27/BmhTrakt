@@ -42,7 +42,7 @@ try {
     if (Get-ChildItem -Path $app -Recurse -File -Filter '*.pdb') { throw 'Debug symbols found in the publish directory.' }
     Invoke-Dotnet vpk pack --packId BmhTrakt.Desktop --packTitle BmhTrakt --packAuthors 'BmhTrakt contributors' `
         --packVersion $Version --packDir $app --mainExe BmhTrakt.exe --icon src/BmhTrakt/Sync.ico `
-        --runtime win-x64 --channel win --framework 'net8-x64-desktop,webview2' --shortcuts StartMenuRoot --noPortable --delta None --outputDir $packed
+        --runtime win-x64 --channel win --framework 'net8-x64-desktop' --shortcuts StartMenuRoot --noPortable --delta None --outputDir $packed
 
     $names = @('BmhTrakt.Desktop-win-Setup.exe', "BmhTrakt.Desktop-$Version-full.nupkg", 'releases.win.json')
     foreach ($name in $names) {

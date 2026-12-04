@@ -253,7 +253,7 @@ internal sealed class LocalStore : IDisposable
         lock (gate)
         {
             if (CurrentAccount != account || FindDraft(submitted.Media.Key) is not { } latest ||
-                latest.Stars is not int stars || submitted.Stars is not int original ||
+                latest.State == "skipped" || latest.Stars is not int stars || submitted.Stars is not int original ||
                 site.Stars(stars) != site.Stars(original)) return;
             if (site == RatingSite.Douban && latest.Comment == submitted.Comment &&
                 site.Subject(latest.DoubanUrl) == target)

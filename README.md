@@ -6,12 +6,27 @@ BmhTrakt reads **Recent Watching** (最近观看) in the NetEase BaoMiHua Window
 
 ## Install and connect
 
-1. Run the Windows x64 installer linked above. Setup checks for the .NET 8 Desktop Runtime and Microsoft Edge WebView2. The app targets Windows 10 build 19041 or later, including Windows 11. If you have a development copy running, exit it from the tray first.
+1. Run the Windows x64 installer linked above. Setup checks for the .NET 8 Desktop Runtime. The app targets Windows 10 build 19041 or later, including Windows 11. If you have a development copy running, exit it from the tray first.
 2. Find the purple double arrows in the notification area. Right-click and choose **检查连接与登录** (connections and sign-in). Register your own Trakt application, enter `http://127.0.0.1:17381/` as its redirect URI, paste its **Client ID** into BmhTrakt and select **登录 Trakt**. [Register a Trakt application](https://developer.trakt.tv/docs/create-an-app)
-3. Sign in to IMDb and Douban from the same panel. Each service opens inside the app and keeps its own login session. You can finish any verification there.
+3. To post to IMDb and Douban, install their local MCP servers and sign in from the same panel.
 4. Open **最近观看** in BaoMiHua and choose **立即同步** (sync now) in the tray. Preview is on by default. Review the readings and resolve ambiguous titles under **待匹配条目** by supplying the correct Trakt title link. Enable **启用实际 Trakt 同步和评分通知** when ready. The first successful live scan establishes a baseline. Subsequent changes enter the sync queue.
 
 To start the app when you sign in to Windows, enable **开机启动** in the tray. To update, choose **检查更新**. The installed app checks this repository's stable GitHub Releases and asks before downloading and restarting. The download link above always points to the latest installer.
+
+### Set up IMDb and Douban ratings
+
+Install Git, Python 3.10 or newer, Node.js 22.13 or newer, and Microsoft Edge. Run these commands in PowerShell once on the Windows account that runs BmhTrakt.
+
+```powershell
+$mcpRoot = Join-Path $env:LOCALAPPDATA 'BmhTrakt\Mcp'
+python -m venv (Join-Path $mcpRoot 'Imdb')
+& (Join-Path $mcpRoot 'Imdb\Scripts\python.exe') -m pip install `
+  'git+https://github.com/TimurKutsenko/imdb-personal-mcp.git@1ba368b360003cfc18e6c59fea457835db75642b'
+npm.cmd install --prefix (Join-Path $mcpRoot 'Douban') `
+  'https://github.com/AaronZ345/douban-cli/releases/download/v0.3.0/douban-cli-0.3.0.tgz'
+```
+
+Restart BmhTrakt, then open **检查连接与登录**. Choose **登录 IMDb**, sign in in the dedicated Edge window, and return to confirm the session import. Choose **登录 豆瓣** to sign in in the separate browser window. Repeat sign-in when an account expires. Upgrading from the embedded browser version requires signing in again.
 
 ## What becomes watched
 
@@ -37,15 +52,15 @@ Choose a single score from **1 to 10**. The app uses the score for each destinat
 
 Each completed movie, episode and season gets its own invitation, including episodes marked watched when you advance. A season finale produces two invitations. Open **待评分** for pending ratings. Once all destinations confirm submission, the entry leaves the list. A partially submitted rating can be retried at the remaining sites. Uncertain matches, authorization problems, repeated sync failures and recovery also appear as Windows notifications.
 
-IMDb confirms a vote as soon as its rating response or on-page confirmation arrives. If confirmation takes longer, you can close the form. The tray checks your personal score in the background and resumes after a restart. It can read the title, episode card or **Your Ratings**. **核对 IMDb 评分** checks an existing vote. If IMDb shows a different score, the form shows that score and lets you decide whether to replace it. The update also checks previously attempted ratings that still have a saved IMDb target.
+BmhTrakt uses the local MCP tools to search and confirm your ratings. If a title has no saved match, choose the correct result or paste its official title URL. Douban needs confirmation on the first match, and a blank comment preserves any existing comment. If an IMDb confirmation is delayed, the tray reads it again using the same MCP session after you close the form or restart the app. To recheck a previous attempt after changing the session, confirm that you signed in to the original account.
 
 ## Data on your PC
 
-The per-user SQLite file at `%LOCALAPPDATA%\BmhTrakt\state.sqlite` holds preferences, the baseline, pending changes and rating drafts. Windows protects Trakt tokens for the current user. Embedded browser sessions live in `%LOCALAPPDATA%\BmhTrakt\WebProfiles`. The installer uses the separate `BmhTrakt.Desktop` application directory. Release downloads contain the application and its dependencies.
+The per-user SQLite file at `%LOCALAPPDATA%\BmhTrakt\state.sqlite` holds preferences, the baseline, pending changes and rating drafts. Windows protects Trakt tokens for the current user. The MCP tools keep their sessions under `%LOCALAPPDATA%\BmhTrakt\Mcp`. IMDb's upstream importer stores a local cookie file. Douban encrypts its session cache. The installer uses the separate `BmhTrakt.Desktop` application directory. Release downloads contain the application and its dependencies.
 
 ## Build, test and publish
 
-Use Windows x64, the .NET 8 SDK and WebView2. From a clean checkout, run the following in PowerShell.
+Use Windows x64 and the .NET 8 SDK. From a clean checkout, run the following in PowerShell.
 
 ```powershell
 dotnet restore tests/BmhTrakt.Tests/BmhTrakt.Tests.csproj --locked-mode

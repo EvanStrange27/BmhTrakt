@@ -6,12 +6,27 @@ BmhTrakt 从网易爆米花 Windows 客户端的**最近观看**读取进度，�
 
 ## 安装与首次同步
 
-1. 运行上方的 Windows x64 安装包。支持 Windows 10 19041 及以上版本和 Windows 11。安装程序会检查 .NET 8 桌面运行时和 Microsoft Edge WebView2。如果旧开发版还在运行，先从托盘退出。
+1. 运行上方的 Windows x64 安装包。支持 Windows 10 19041 及以上版本和 Windows 11。安装程序会检查 .NET 8 桌面运行时。如果旧开发版还在运行，先从托盘退出。
 2. 在通知区域找到紫色双向箭头，右键打开**检查连接与登录**。在 Trakt 注册自己的应用，将回调地址填为 `http://127.0.0.1:17381/`。把 **Client ID** 粘贴到本应用，点击**登录 Trakt**完成授权。[注册 Trakt 应用](https://developer.trakt.tv/docs/create-an-app)
-3. 在同一面板内登录 IMDb 和豆瓣。两站各自保存应用内会话；遇到验证码或需要确认账号时，也在应用内完成。
+3. 要向 IMDb 和豆瓣发布评分，先安装本地 MCP 服务，再在同一面板登录。
 4. 打开爆米花的**最近观看**，在托盘点击**立即同步**。默认先预览。遇到同名或匹配不确定的条目，可在**待匹配条目**填写正确的 Trakt 链接。核对后打开**启用实际 Trakt 同步和评分通知**。首次成功的实际读取建立基线，后续变化进入同步队列。
 
 需要登录 Windows 后自动运行时，在托盘勾选**开机启动**。更新时点击托盘的**检查更新**，确认下载后可立即重启，也可以留到下次启动。仓库首页的下载链接始终指向最新稳定版。
+
+### 配置 IMDb 和豆瓣评分
+
+在运行 BmhTrakt 的 Windows 账号安装 Git、Python 3.10 或更新版本、Node.js 22.13 或更新版本及 Microsoft Edge。打开 PowerShell 执行一次。
+
+```powershell
+$mcpRoot = Join-Path $env:LOCALAPPDATA 'BmhTrakt\Mcp'
+python -m venv (Join-Path $mcpRoot 'Imdb')
+& (Join-Path $mcpRoot 'Imdb\Scripts\python.exe') -m pip install `
+  'git+https://github.com/TimurKutsenko/imdb-personal-mcp.git@1ba368b360003cfc18e6c59fea457835db75642b'
+npm.cmd install --prefix (Join-Path $mcpRoot 'Douban') `
+  'https://github.com/AaronZ345/douban-cli/releases/download/v0.3.0/douban-cli-0.3.0.tgz'
+```
+
+重新打开 BmhTrakt，进入**检查连接与登录**。点击**登录 IMDb**，在独立 Edge 窗口登录，返回应用确认导入会话。点击**登录 豆瓣**后，在打开的浏览器窗口完成登录。会话到期时重复登录。从内置网页版本升级后也需要重新登录一次。
 
 ## 怎样判断已看完
 
@@ -37,15 +52,15 @@ BmhTrakt 从网易爆米花 Windows 客户端的**最近观看**读取进度，�
 
 每部电影、每个单集和每季各提醒一次。开始看后续集时，补记的每一集也会单独提醒。看完季终集会收到该集和该季两条通知。可从**待评分**继续处理。所有目标都确认后，条目自动移出列表。部分提交成功时，仅重试剩余平台。待匹配条目、Trakt 授权失效、连续读取或同步失败及恢复也会通知。
 
-IMDb 当场确认评分成功后，应用立即显示「已提交」。如果结果稍慢，窗口会显示「已发送，待 IMDb 确认」，这时就可以关闭窗口。托盘会从详情页、单集卡片或账号的 **Your Ratings** 核对个人星级，重启后继续。点「核对 IMDb 评分」只会查询现有评分。若官网分数不同，由你决定是否覆盖。升级时也会核对旧版已尝试提交且保留了 IMDb 条目编号的评分。
+应用通过本地 MCP 搜索条目并回读个人评分。缺少已确认的映射时，可选择搜索结果或粘贴官方作品链接。豆瓣首次匹配需要确认，短评留空时保留已有短评。IMDb 评分若未即时确认，托盘会用同一 MCP 会话后台核对，重启后继续。核对旧版提交记录或重新登录前的记录时，应用会请你确认当前是原 IMDb 账号。
 
 ## 本机数据
 
-设置、基线、待发记录和评分草稿存放在 `%LOCALAPPDATA%\BmhTrakt\state.sqlite`。Trakt 令牌由 Windows 按当前用户加密，IMDb 和豆瓣的应用内会话保存在 `%LOCALAPPDATA%\BmhTrakt\WebProfiles`。安装器另用 `BmhTrakt.Desktop` 目录存放程序。
+设置、基线、待发记录和评分草稿存放在 `%LOCALAPPDATA%\BmhTrakt\state.sqlite`。Trakt 令牌由 Windows 按当前用户加密，MCP 会话保存在 `%LOCALAPPDATA%\BmhTrakt\Mcp`。IMDb 上游导入工具保存本地 Cookie 文件，豆瓣加密保存登录缓存。安装器另用 `BmhTrakt.Desktop` 目录存放程序。
 
 ## 构建与发布
 
-在装有 .NET 8 SDK 和 WebView2 的 Windows x64 电脑上，从仓库根目录运行以下 PowerShell 命令。
+在装有 .NET 8 SDK 的 Windows x64 电脑上，从仓库根目录运行以下 PowerShell 命令。
 
 ```powershell
 dotnet restore tests/BmhTrakt.Tests/BmhTrakt.Tests.csproj --locked-mode

@@ -4,6 +4,9 @@ using System.Text;
 using System.Text.Json;
 using BmhTrakt;
 
+if (args is ["--mock-ratings"]) { await McpRatingChecks.ServeAsync(); return; }
+if (args is ["--mcp-smoke"]) { await McpRatingChecks.LiveSmokeAsync(); return; }
+
 var checks = 0;
 var now = DateTimeOffset.Parse("2026-12-01T00:00:00Z");
 var first = Episode(1, 1, 1);
@@ -267,7 +270,7 @@ finally
         if (File.Exists(database + suffix)) File.Delete(database + suffix);
 }
 ImdbVerificationChecks.Run(Check);
-await RatingBrowserChecks.RunAsync(Check);
+await McpRatingChecks.RunAsync(Check);
 await RatingWindowChecks.RunAsync(Check);
 Console.WriteLine($"{checks} BmhTrakt checks passed.");
 

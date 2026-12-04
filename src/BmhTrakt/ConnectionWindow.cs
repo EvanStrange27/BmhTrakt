@@ -6,6 +6,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
@@ -19,8 +20,11 @@ internal sealed partial class TrayApp
 {
     private static readonly string[] Sites = ["Trakt", "IMDb", "豆瓣"];
     private readonly Dictionary<string, TextBlock> serviceLabels = new();
-    private readonly Dictionary<RatingSite, int> webChecks = new();
-    private readonly HashSet<RatingSite> webSignIns = new();
+    private readonly SemaphoreSlim imdbMcpGate = new(1, 1);
+    private readonly SemaphoreSlim doubanMcpGate = new(1, 1);
+    private readonly HashSet<RatingSite> mcpSignIns = new();
+
+    private SemaphoreSlim McpGate(RatingSite site) => site == RatingSite.Imdb ? imdbMcpGate : doubanMcpGate;
     private TextBlock? scanStatus;
     private TextBox? previewText;
     private ComboBox? unmatched;
@@ -153,7 +157,7 @@ internal sealed partial class TrayApp
             else
             {
                 var target = site == 1 ? RatingSite.Imdb : RatingSite.Douban;
-                sites.Children.Add(ui.Button("在应用内登录 " + service, async (_, _) => await CheckWebServiceAsync(target, true)));
+                sites.Children.Add(ui.Button("登录 " + service, async (_, _) => await CheckMcpServiceAsync(target, true)));
             }
         }
         body.Children.Add(ui.Card(sites));
@@ -288,7 +292,7 @@ internal sealed partial class TrayApp
     {
         if (site != 0)
         {
-            await CheckWebServiceAsync(site == 1 ? RatingSite.Imdb : RatingSite.Douban, false);
+            await CheckMcpServiceAsync(site == 1 ? RatingSite.Imdb : RatingSite.Douban, false);
             return;
         }
         var name = Sites[site];
@@ -331,29 +335,41 @@ internal sealed partial class TrayApp
         SaveService(name, new(network, login, checkedAt));
     }
 
-    private async Task CheckWebServiceAsync(RatingSite site, bool interactive)
+    private async Task CheckMcpServiceAsync(RatingSite site, bool interactive)
     {
-        if (webSignIns.Contains(site)) return;
-        if (interactive) webSignIns.Add(site);
-        var version = webChecks.GetValueOrDefault(site) + 1;
-        webChecks[site] = version;
+        if (mcpSignIns.Contains(site)) return;
+        if (interactive) mcpSignIns.Add(site);
+        var gate = McpGate(site);
+        bool entered = false;
         if (serviceLabels.TryGetValue(site.Name(), out var label))
-            label.Text = interactive ? "正在打开应用内登录…" : "正在检查应用内账号…";
+            label.Text = interactive ? "正在打开独立浏览器登录…" : "正在检查 MCP 账号…";
         try
         {
-            var result = await WebRatings.AccountAsync(site, panel, interactive, exit.Token);
-            if (webChecks[site] == version) SaveService(site.Name(), result);
+            await gate.WaitAsync(exit.Token);
+            entered = true;
+            if (interactive)
+            {
+                bool imported = await McpProcess.SignInAsync(site, () => MessageBox.Show(
+                    "在独立的 Edge 窗口登录 IMDb。登录成功后返回此处导入会话。",
+                    "IMDb 登录", MessageBoxButton.OKCancel, MessageBoxImage.Information) == MessageBoxResult.OK, exit.Token);
+                if (imported && site == RatingSite.Imdb) WakeImdbChecks();
+            }
+            await using var process = await McpProcess.OpenAsync(site, exit.Token);
+            SaveService(site.Name(), await new McpRatings(site, process.Client).AccountAsync(exit.Token));
         }
         catch (Exception error) when (!exit.IsCancellationRequested)
         {
-            if (webChecks[site] == version)
-                SaveService(site.Name(), new(error is TimeoutException ? "连接超时" : error.Message, "登录状态待验证", DateTimeOffset.Now));
+            SaveService(site.Name(), new(error is TimeoutException ? "连接超时" : error.Message, "登录状态待验证", DateTimeOffset.Now));
         }
         catch (OperationCanceledException) when (exit.IsCancellationRequested) { }
-        finally { if (interactive) webSignIns.Remove(site); }
+        finally
+        {
+            if (entered) gate.Release();
+            if (interactive) mcpSignIns.Remove(site);
+        }
     }
 
-    private static string ServiceKey(string site) => (site == "Trakt" ? "service:" : "webview-service:") + site;
+    private static string ServiceKey(string site) => (site == "Trakt" ? "service:" : "mcp-service:") + site;
 
     private void SaveService(string site, ServiceCheck state)
     {

@@ -11,6 +11,7 @@ internal sealed record ImdbCheck(string Target, string? Viewer, DateTimeOffset D
     bool Legacy = false, int Tries = 0, string Status = "waiting", int? WebsiteStars = null)
 {
     public bool CanSubmit => Status is "different" or "unrated" or "rejected";
+    public bool HasMcpSession => Viewer?.StartsWith("mcp:", StringComparison.Ordinal) == true;
     public string Label => Status switch
     {
         "different" => $"IMDb 当前为 {WebsiteStars} 分",
@@ -19,7 +20,7 @@ internal sealed record ImdbCheck(string Target, string? Viewer, DateTimeOffset D
         "login" => "请登录 IMDb 后核对",
         "challenge" => "请完成 IMDb 的访问验证",
         "viewer" => "请切回提交时的 IMDb 账号",
-        _ => Legacy ? "等待核对已有评分" : "已发送，待 IMDb 确认"
+        _ => Legacy ? "等待核对已有 IMDb 评分" : "已发送，待 IMDb 确认"
     };
 }
 
@@ -79,21 +80,10 @@ internal static class RatingSites
         return null;
     }
 
-    public static string Search(this RatingSite site, Media media, string? exactImdb = null)
+    public static string RatingSearch(this Media media) => media.Kind switch
     {
-        var term = exactImdb ?? (media.Kind switch
-        {
-            Kind.Season => $"{media.Title} 第{media.Season}季",
-            Kind.Episode => $"{media.Title} S{media.Season:00}E{media.Episode:00}",
-            _ => $"{media.Title} {media.Year}".Trim()
-        });
-        var prefix = site == RatingSite.Douban ? "https://search.douban.com/movie/subject_search?search_text="
-            : "https://www.imdb.com/find/?q=";
-        return prefix + Uri.EscapeDataString(term);
-    }
-
-    public static string Login(this RatingSite site) => site == RatingSite.Imdb
-        ? "https://www.imdb.com/registration/signin/" : "https://accounts.douban.com/passport/login?source=movie";
-    public static string Account(this RatingSite site) => site == RatingSite.Imdb
-        ? "https://www.imdb.com/registration/accountsettings/" : "https://www.douban.com/mine/";
+        Kind.Season => $"{media.Title} 第{media.Season}季",
+        Kind.Episode => $"{media.Title} S{media.Season:00}E{media.Episode:00}",
+        _ => media.Title
+    };
 }

@@ -4,6 +4,10 @@ Identical upstream files are stored once. Versions correspond to the application
 
 | Package | Version | Included notice |
 | --- | --- | --- |
+| ModelContextProtocol.Core | 2.4.1 | [ModelContextProtocol-LICENSE.txt](ModelContextProtocol-LICENSE.txt) |
+| Microsoft.Extensions.AI.Abstractions | 10.11.0 | [DotNet-LICENSE.txt](DotNet-LICENSE.txt) |
+| Microsoft.Extensions.DependencyInjection.Abstractions, Microsoft.Extensions.Logging.Abstractions, System.Diagnostics.DiagnosticSource, System.IO.Pipelines, System.Net.ServerSentEvents | 10.0.14 | [DotNet-LICENSE.txt](DotNet-LICENSE.txt) · [DotNet-THIRD-PARTY-NOTICES.txt](DotNet-THIRD-PARTY-NOTICES.txt) |
+| System.Text.Encodings.Web, System.Text.Json | 10.0.13 | [DotNet-LICENSE.txt](DotNet-LICENSE.txt) · [DotNet-THIRD-PARTY-NOTICES.txt](DotNet-THIRD-PARTY-NOTICES.txt) |
 | Microsoft.Web.WebView2 | 1.0.3179.45 | [Microsoft.Web.WebView2-LICENSE.txt](Microsoft.Web.WebView2-LICENSE.txt) |
 | Microsoft.Web.WebView2 | 1.0.3179.45 | [Microsoft.Web.WebView2-NOTICE.txt](Microsoft.Web.WebView2-NOTICE.txt) |
 | Microsoft.Windows.SDK.BuildTools.MSIX | 1.7.20250829.1 | [Microsoft.Windows.SDK.BuildTools.MSIX-NOTICE.txt](Microsoft.Windows.SDK.BuildTools.MSIX-NOTICE.txt) |

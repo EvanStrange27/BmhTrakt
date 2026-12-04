@@ -217,10 +217,10 @@ internal sealed partial class TrayApp
                 {
                     stop.ThrowIfCancellationRequested();
                     if (!runner.Live || account != store.CurrentAccount || store.FindDraft(key) is not { } current ||
-                        current.Stars != score || current.Comment != draft.Comment)
+                        current.State == "skipped" || current.Stars != score || current.Comment != draft.Comment)
                         throw new InvalidOperationException("评分或同步设置已变更，请重新提交");
                 }
-                async Task PublishWebAsync()
+                async Task PublishMcpAsync()
                 {
                     foreach (var site in targets.Where(site => site != RatingSite.Trakt && !draft.Published(site)))
                     {
@@ -236,37 +236,65 @@ internal sealed partial class TrayApp
                                 messages.Remove(site);
                                 continue;
                             }
-                            messages[site] = site == RatingSite.Imdb ? "正在打开 IMDb 评分…" : "正在核对条目和评分…";
-                            Refresh();
-                            var imdb = store.Get("imdb:" + key) ?? media.Imdb;
-                            var known = site == RatingSite.Imdb ? RatingSites.ImdbTitle(imdb) : draft.DoubanUrl;
-                            using var browser = new SiteBrowser(site, window);
-                            await browser.StartAsync(stop);
-                            var target = await WebRatings.ResolveAsync(browser, site, media, known, imdb, stop);
-                            CheckDraft();
-                            if (site == RatingSite.Imdb) store.Set("imdb:" + key, new Uri(target).Segments[^1].Trim('/'));
-                            else store.SaveDraft(store.FindDraft(key)! with { DoubanUrl = target });
-                            var result = await WebRatings.PublishAsync(browser, site, target, site.Stars(score), draft.Comment, CheckDraft, stop,
-                                beforeImdbSend: viewer =>
-                                {
-                                    var check = new ImdbCheck(target, viewer, DateTimeOffset.UtcNow.AddSeconds(8), Guid.NewGuid());
-                                    if (!store.UpdateImdbCheck(attempt, target, account, check))
-                                        throw new InvalidOperationException("评分或条目已变更，请重新打开。");
-                                    attempt = attempt with { ImdbCheck = check };
-                                    messages.Remove(site);
-                                }, receiptLifetime: exit.Token);
-                            messages.Remove(site);
-                            if (result.State == "saved")
+                            var gate = McpGate(site);
+                            await gate.WaitAsync(stop);
+                            try
                             {
-                                store.ConfirmWebRating(attempt, site, target, account);
-                                SaveService(site.Name(), new("可达", "应用内已登录", DateTimeOffset.Now));
+                                CheckDraft();
+                                attempt = store.FindDraft(key)!;
+                                if (attempt.Published(site)) continue;
+                                var viewer = site == RatingSite.Imdb ? McpProcess.ImdbViewer() : null;
+                                messages[site] = "正在核对条目和评分…";
+                                Refresh();
+                                await using var process = await McpProcess.OpenAsync(site, stop);
+                                var ratings = new McpRatings(site, process.Client);
+                                var known = site == RatingSite.Imdb
+                                    ? RatingSites.ImdbTitle(store.Get("imdb:" + key) ?? media.Imdb)
+                                    : site.Subject(attempt.DoubanUrl);
+                                bool imdbWriteStarted = false;
+                                void Guard()
+                                {
+                                    CheckDraft();
+                                    if (site == RatingSite.Imdb && viewer != McpProcess.ImdbViewer())
+                                        throw new InvalidOperationException("IMDb 登录已变化，请重新提交。");
+                                }
+                                async Task PublishTargetAsync(string target)
+                                {
+                                    await ratings.PublishAsync(target, media.Kind, site.Stars(score), draft.Comment, Guard, () =>
+                                    {
+                                        if (viewer is null) throw new InvalidOperationException("请先在设置中登录 IMDb。");
+                                        var check = new ImdbCheck(target, viewer, DateTimeOffset.UtcNow.AddSeconds(8), Guid.NewGuid());
+                                        if (!store.UpdateImdbCheck(attempt, target, account, check))
+                                            throw new InvalidOperationException("评分或条目已变更，请重新打开。");
+                                        attempt = attempt with { ImdbCheck = check };
+                                        imdbWriteStarted = true;
+                                    }, stop);
+                                    Guard();
+                                    store.ConfirmWebRating(attempt, site, target, account);
+                                }
+
+                                if (known is not null)
+                                {
+                                    try { await PublishTargetAsync(known); }
+                                    catch (RatingTargetException) when (site == RatingSite.Imdb && !imdbWriteStarted) { known = null; }
+                                }
+                                if (known is null)
+                                {
+                                    var target = RatingMatchWindow.Choose(window, site, media, ratings, stop)
+                                        ?? throw new RatingMatchPendingException();
+                                    Guard();
+                                    if (site == RatingSite.Imdb) store.Set("imdb:" + key, new Uri(target).Segments[^1].Trim('/'));
+                                    else store.SaveDraft(store.FindDraft(key)! with { DoubanUrl = target });
+                                    await PublishTargetAsync(target);
+                                }
+                                messages.Remove(site);
+                                SaveService(site.Name(), new("MCP 已连接", $"{site.Name()} 已登录", DateTimeOffset.Now));
                             }
-                            else if (attempt.ImdbCheck is { } check && result.State is "rejected" or "login" or "challenge")
-                                store.UpdateImdbCheck(attempt, target, account, check with { Status = result.State });
+                            finally { gate.Release(); }
                         }
                         catch (Exception error) when (!stop.IsCancellationRequested)
                         {
-                            messages[site] = error is TimeoutException ? $"打开{site.Name()} 页面超时，可重试" : error.Message;
+                            messages[site] = error is TimeoutException ? $"{site.Name()} MCP 请求超时，可重新核对" : error.Message;
                             if (error is RatingMatchPendingException && store.CurrentAccount == account)
                                 NotifyRatingMatch(site, media, account);
                         }
@@ -282,10 +310,10 @@ internal sealed partial class TrayApp
                     if (delivery.Health == SyncHealth.AuthorizationRequired) ObserveIncident("trakt", delivery.Health);
                     messages[RatingSite.Trakt] = delivery.Message ?? "等待 Trakt 确认";
                 }
-                await Task.WhenAll(PublishTraktAsync(), PublishWebAsync());
+                await Task.WhenAll(PublishTraktAsync(), PublishMcpAsync());
                 var latest = store.FindDraft(key) ?? draft;
                 summary.Text = latest.FullyPublished() ? "评分已提交到所有目标平台。" :
-                    latest.ImdbCheck is { CanSubmit: false } ? "可以关闭窗口，IMDb 评分会在后台继续核对。" : "草稿已保存，可重试尚未完成的平台。";
+                    latest.ImdbCheck is { CanSubmit: false, HasMcpSession: true } ? "可以关闭窗口，IMDb 评分会在后台继续核对。" : "草稿已保存，可重试尚未完成的平台。";
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             catch (Exception error) { summary.Text = error.Message; }
