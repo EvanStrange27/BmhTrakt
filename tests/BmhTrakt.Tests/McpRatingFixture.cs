@@ -39,6 +39,7 @@ internal static partial class McpRatingChecks
                 var id = Read("id");
                 var titleId = Read("title_id");
                 object value;
+                bool textOnly = false;
                 switch (name)
                 {
                     case "auth_status":
@@ -48,8 +49,12 @@ internal static partial class McpRatingChecks
                         value = new { result = new[] { new { id = "tt1234567", title = "Example", year = 2026, type = "movie" } } };
                         break;
                     case "get_my_rating":
-                        value = new { id = titleId, type = titleId == "tt0000099" ? "TV Episode" : "Movie", title = "Example",
-                            myRating = imdb.TryGetValue(titleId, out var stars) ? (int?)stars : null };
+                        bool hasRating = imdb.TryGetValue(titleId, out var stars);
+                        textOnly = titleId == "tt0000099" && !hasRating;
+                        value = textOnly
+                            ? new { id = titleId, type = "TV Episode", title = "Example" }
+                            : new { id = titleId, type = titleId == "tt0000099" ? "TV Episode" : "Movie", title = "Example",
+                                myRating = hasRating ? (int?)stars : null };
                         break;
                     case "set_my_rating":
                         int rating = args.GetProperty("rating").GetInt32();
@@ -79,7 +84,9 @@ internal static partial class McpRatingChecks
                     default:
                         throw new InvalidOperationException(name);
                 }
-                result = new { content = Array.Empty<object>(), structuredContent = value };
+                result = textOnly
+                    ? new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(value) } } }
+                    : new { content = Array.Empty<object>(), structuredContent = value };
             }
             await Console.Out.WriteLineAsync(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = requestId, result }));
         }

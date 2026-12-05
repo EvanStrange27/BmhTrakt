@@ -6,7 +6,6 @@ using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Web;
 using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -89,7 +88,7 @@ internal sealed partial class TrayApp : Application
     {
         base.OnStartup(e);
         var notifications = AppNotificationManager.Default;
-        notifications.NotificationInvoked += (_, arguments) => DispatchNotification(arguments.Argument);
+        notifications.NotificationInvoked += (_, arguments) => DispatchNotification(arguments);
         notifications.Register();
         var args = AppInstance.GetCurrent().GetActivatedEventArgs();
         var instance = AppInstance.FindOrRegisterForKey("BmhTrakt.Desktop");
@@ -100,11 +99,11 @@ internal sealed partial class TrayApp : Application
             return;
         }
 
-        instance.Activated += (_, arguments) => Dispatcher.BeginInvoke(() =>
+        instance.Activated += (_, arguments) =>
         {
-            if (arguments.Data is AppNotificationActivatedEventArgs action) OnNotification(action.Argument);
-            else ShowPanel(false);
-        });
+            if (arguments.Data is AppNotificationActivatedEventArgs action) DispatchNotification(action);
+            else Dispatcher.BeginInvoke(() => ShowPanel(false));
+        };
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("立即同步", null, async (_, _) => { ShowPanel(true); await ScanAsync(true); });
         menu.Items.Add("待匹配条目", null, (_, _) => ShowMatches());
@@ -126,7 +125,7 @@ internal sealed partial class TrayApp : Application
         store.RatingsChanged += WakeImdbChecks;
         imdbWorker = RunImdbChecksAsync(exit.Token);
         playback = new PlaybackMonitor(Dispatcher, OnPlaybackObservation, () => schedule.HasPlaybackRequest);
-        if (args.Data is AppNotificationActivatedEventArgs opening) DispatchNotification(opening.Argument);
+        if (args.Data is AppNotificationActivatedEventArgs opening) DispatchNotification(opening);
         else if (e.Args.Contains("--settings", StringComparer.Ordinal)) ShowPanel(false);
     }
 
@@ -209,15 +208,20 @@ internal sealed partial class TrayApp : Application
         }
     }
 
-    private void DispatchNotification(string arguments) => Dispatcher.BeginInvoke(() => OnNotification(arguments));
-
-    private void OnNotification(string arguments)
+    private void DispatchNotification(AppNotificationActivatedEventArgs activation)
     {
-        var query = HttpUtility.ParseQueryString(arguments);
-        switch (query["action"])
+        var arguments = activation.Arguments;
+        if (!arguments.TryGetValue("action", out var action)) return;
+        arguments.TryGetValue("id", out var key);
+        Dispatcher.BeginInvoke(() => OnNotification(action, key));
+    }
+
+    private void OnNotification(string action, string? key)
+    {
+        switch (action)
         {
             case "match":
-                ShowMatches(query["id"]);
+                ShowMatches(key);
                 return;
             case "account":
                 ShowPanel(true);
@@ -234,8 +238,8 @@ internal sealed partial class TrayApp : Application
                 sourcePath?.Focus();
                 return;
         }
-        if (query["id"] is not string key || store.FindDraft(key) is not { } draft) return;
-        switch (query["action"])
+        if (key is null || store.FindDraft(key) is not { } draft) return;
+        switch (action)
         {
             case "skip":
                 store.SaveDraft(draft with { State = "skipped" });

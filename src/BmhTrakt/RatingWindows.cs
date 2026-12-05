@@ -69,9 +69,9 @@ internal sealed partial class TrayApp
 
     private void OpenRating(Draft original)
     {
-        if (ratingWindows.TryGetValue(original.Media.Key, out var visible)) { visible.Activate(); return; }
-        var window = CreateRatingWindow(original);
-        window.Show();
+        if (!ratingWindows.TryGetValue(original.Media.Key, out var window)) window = CreateRatingWindow(original);
+        if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
+        if (!window.IsVisible) window.Show();
         window.Activate();
     }
 

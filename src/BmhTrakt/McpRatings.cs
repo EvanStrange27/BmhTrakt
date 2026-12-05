@@ -115,7 +115,9 @@ internal sealed class McpRatings(RatingSite site, McpClient client)
 
         var rating = Field(result, "myRating");
         var stars = Number(result, "myRating");
-        if (rating.ValueKind != JsonValueKind.Null && stars is not (>= 1 and <= 10)) throw InvalidReply();
+        // IMDb Personal MCP omits myRating when the title has no personal vote.
+        if (rating.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined) && stars is not (>= 1 and <= 10))
+            throw InvalidReply();
         return new(new(target, title, Text(result, "year"), type), stars);
     }
 
