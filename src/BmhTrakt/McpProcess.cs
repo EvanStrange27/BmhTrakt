@@ -2,11 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.Win32;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
@@ -136,32 +134,14 @@ internal sealed class McpProcess : IAsyncDisposable
             return true;
         }
 
-        var import = CreateStartInfo(site, "auth");
-        var edge = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe", "", null) as string;
-        if (edge is null || !File.Exists(edge)) throw new InvalidOperationException("请安装 Microsoft Edge 以登录 IMDb。");
-        var profile = Path.Combine(Root, "ImdbEdge");
-        Directory.CreateDirectory(profile);
-        var endpointFile = Path.Combine(profile, "DevToolsActivePort");
-        File.Delete(endpointFile);
-        var start = new ProcessStartInfo(edge) { UseShellExecute = false };
-        foreach (var arg in new[] { "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
-                     "--user-data-dir=" + profile, "--no-first-run", "https://www.imdb.com/registration/signin/" })
-            start.ArgumentList.Add(arg);
-        var browser = Process.Start(start) ?? throw new InvalidOperationException("无法打开 IMDb 登录窗口。");
-        try
+        var auth = CreateStartInfo(site, "auth");
+        return await ImdbEdgeLogin.ImportAsync(Path.Combine(Root, "ImdbEdge"), importImdb, (endpoint, token) =>
         {
-            if (!importImdb()) return false;
-            stop.ThrowIfCancellationRequested();
-            if (browser.HasExited || !File.Exists(endpointFile) ||
-                !int.TryParse((await File.ReadAllLinesAsync(endpointFile, stop)).FirstOrDefault(), out var port) ||
-                port is < 1 or > 65535)
-                throw new InvalidOperationException("IMDb 登录窗口已关闭或无法连接，请重新登录。");
-            import.ArgumentList.Add("--cdp-url");
-            import.ArgumentList.Add($"http://127.0.0.1:{port}");
-            await RunAsync(import, TimeSpan.FromSeconds(20), "IMDb 会话导入失败。请在登录窗口进入 IMDb 首页后重试。", stop);
-            return true;
-        }
-        finally { Close(browser); }
+            auth.ArgumentList.Add("--cdp-url");
+            auth.ArgumentList.Add(endpoint.GetLeftPart(UriPartial.Authority));
+            return RunAsync(auth, TimeSpan.FromSeconds(20),
+                "IMDb 会话导入失败。请在登录窗口进入 IMDb 首页后重试。", token);
+        }, stop);
     }
 
     private static async Task RunAsync(ProcessStartInfo start, TimeSpan limit, string failure, CancellationToken stop)

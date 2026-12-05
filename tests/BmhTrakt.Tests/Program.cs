@@ -271,6 +271,7 @@ finally
 }
 ImdbVerificationChecks.Run(Check);
 await McpRatingChecks.RunAsync(Check);
+await ImdbEdgeLoginChecks.RunAsync(Check);
 await RatingWindowChecks.RunAsync(Check);
 Console.WriteLine($"{checks} BmhTrakt checks passed.");
 
