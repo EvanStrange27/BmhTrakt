@@ -112,11 +112,11 @@ internal sealed class LocalStore : IDisposable
                     INSERT OR REPLACE INTO account_archive SELECT $old,'drafts',key,payload FROM drafts;
                     INSERT OR REPLACE INTO account_archive SELECT $old,'finishes',key,NULL FROM finishes;
                     INSERT OR REPLACE INTO account_archive SELECT $old,'settings',key,value FROM settings
-                        WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes');
+                        WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan');
                     DELETE FROM outbox;
                     DELETE FROM drafts;
                     DELETE FROM finishes;
-                    DELETE FROM settings WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes');
+                    DELETE FROM settings WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan');
                     INSERT INTO outbox SELECT key,payload FROM account_archive WHERE account=$new AND source='outbox';
                     INSERT INTO drafts SELECT key,payload FROM account_archive WHERE account=$new AND source='drafts';
                     INSERT INTO finishes SELECT key FROM account_archive WHERE account=$new AND source='finishes';
@@ -161,6 +161,19 @@ internal sealed class LocalStore : IDisposable
             tx.Commit();
         }
         if (addedDrafts) RatingsChanged?.Invoke();
+    }
+
+    // A previously interrupted seek can have saved a different position. Resolve it from
+    // the new snapshot and persist the upload together with the receipt, across restarts.
+    public void ResolveInterruptedResume(Dictionary<string, ResumeWrite> writes, ListedItem local, bool upload, DateTimeOffset now)
+    {
+        lock (gate)
+        {
+            using var tx = db.BeginTransaction();
+            if (upload) Enqueue(new(local.Media, "pause", local.Progress, now), tx);
+            SetSetting("resume_writes", JsonSerializer.Serialize(writes), tx);
+            tx.Commit();
+        }
     }
 
     public void SaveImport(Dictionary<string, ResumeWrite> writes, IReadOnlyList<ListedItem> baseline, RecentItem card, Media media)

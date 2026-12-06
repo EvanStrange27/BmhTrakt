@@ -56,7 +56,9 @@ internal sealed partial class TrayApp
         controls.Children.Add(liveToggle);
         scanStatus = ui.Label(lastScanMessage ?? "默认使用预览模式。", muted: true);
         controls.Children.Add(scanStatus);
+        controls.Children.Add(ui.Label("最近一次手动同步", muted: true));
         previewText = ui.Input("", multi: true);
+        AutomationProperties.SetName(previewText, "最近一次手动同步的逐条结果");
         previewText.IsReadOnly = true;
         previewText.MaxHeight = 195;
         previewText.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
@@ -200,22 +202,10 @@ internal sealed partial class TrayApp
     private void RefreshPreview()
     {
         RefreshPendingMatches();
-        if (previewText is null || runner.Last is not { } latest) return;
-        var lines = new List<string>();
-        if (latest.ResumeLines is not null) lines.AddRange(latest.ResumeLines);
-        if (latest.Changes.Count > 0)
-        {
-            lines.AddRange(latest.Changes.Select(change => $"{change.Media.Label} · " +
-                (change.Watched ? change.Inferred ? "已开始后续集，补记已看" : "已看" : $"续播 {change.Progress:0.#}%")));
-        }
-        else if (latest.Read.Success && lines.Count == 0)
-        {
-            lines.Add("本轮没有新的同步动作。读取样本");
-            lines.AddRange(latest.Read.Items.Select(item => $"{item.Title}" +
-                (item.Episode is int episode ? $" · {(item.Season is int season ? $"第 {season} 季" : "")}第 {episode} 集" : "") +
-                $" · {item.Progress:0.#}%"));
-        }
-        previewText.Text = string.Join(Environment.NewLine, lines);
+        if (previewText is null) return;
+        var report = runner.LastManual;
+        previewText.Text = report is null ? "尚无手动同步记录。" : string.Join(Environment.NewLine,
+            new[] { $"{report.At.ToLocalTime():yyyy-MM-dd HH:mm:ss} · {report.Message}" }.Concat(report.Lines));
     }
 
     private void ShowMatches(string? key = null)

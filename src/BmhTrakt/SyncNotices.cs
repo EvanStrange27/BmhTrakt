@@ -54,4 +54,4 @@ internal sealed record SyncIncident(SyncHealth Problem = SyncHealth.Unknown, int
     }
 }
 
-internal sealed record DeliveryResult(SyncHealth Health, string? Message = null);
+internal sealed record DeliveryResult(SyncHealth Health, string? Message = null, int Uploaded = 0);

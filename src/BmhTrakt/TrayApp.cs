@@ -181,7 +181,7 @@ internal sealed partial class TrayApp : Application
                 if (trigger == ScanTrigger.Manual) UpdateStatus("正在检查最近观看。");
                 return null;
             }
-            UpdateStatus(result.Message);
+            UpdateStatus(trigger == ScanTrigger.Manual ? result.Message : "后台检查 · " + result.Message);
             RefreshPreview();
             NotifyMatches();
             if (runner.Live)

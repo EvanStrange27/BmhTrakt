@@ -92,7 +92,7 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
                 if (InspectClient().Activity != ClientActivity.Closed)
                     return Unavailable("爆米花已打开，稍后读取。");
                 launched = Process.Start(new ProcessStartInfo(exe)
-                    { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
+                    { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(exe)!, WindowStyle = ProcessWindowStyle.Hidden });
                 if (launched is null) return Unavailable("未能启动爆米花。", actionable: true);
                 for (int i = 0; i < 32 && window == IntPtr.Zero && WaitReason() is null && !launched.HasExited; i++)
                 {

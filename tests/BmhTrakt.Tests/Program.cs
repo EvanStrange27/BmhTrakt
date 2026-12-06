@@ -69,8 +69,8 @@ Check(ResumeRules.Compare([new(three, 12)], [new(five, 89.98)], catalogs, now, i
 imports[five.Key] = new(90);
 Check(ResumeRules.Compare([new(three, 12)], [new(five, 2)], catalogs, now, imports).Count == 0,
     "interrupted import does not finish preceding episodes");
-Check(ResumeRules.Decide(new(five, 123, 90), 90, imports[five.Key]) == ResumeAction.Import,
-    "a failed seek remains pending even if the displayed percentage matches");
+Check(ResumeRules.Decide(new(five, 123, 90), 90, imports[five.Key]) == ResumeAction.Equal,
+    "a fresh matching reading resolves a failed seek");
 imports[five.Key] = new(90, 89.98);
 Check(ResumeRules.Compare([new(five, 89.98)], [new(five, 95)], catalogs, now, imports).Single().Watched,
     "genuine progress beyond a verified import still counts");
@@ -309,6 +309,7 @@ finally
         if (File.Exists(database + suffix)) File.Delete(database + suffix);
 }
 await ResumeChecks.RunAsync(Check);
+await ManualBatchChecks.RunAsync(Check);
 ImdbVerificationChecks.Run(Check);
 await McpRatingChecks.RunAsync(Check);
 await ImdbEdgeLoginChecks.RunAsync(Check);

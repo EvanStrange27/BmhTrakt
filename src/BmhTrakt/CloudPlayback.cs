@@ -18,7 +18,6 @@ internal static class ResumeRules
     // Trakt rounds percentages. The player stores whole seconds; remember its verified reading.
     public static ResumeAction Decide(CloudPause cloud, double? local, ResumeWrite? write)
     {
-        if (write is { Saved: null }) return cloud.Tmdb.HasValue ? ResumeAction.Import : ResumeAction.MissingId;
         if (write is { Saved: double saved } && Math.Abs(write.Target - cloud.Progress) < 0.005 &&
             (local is null || Math.Abs(saved - local.Value) < 0.005)) return ResumeAction.Equal;
         if (local is double progress)

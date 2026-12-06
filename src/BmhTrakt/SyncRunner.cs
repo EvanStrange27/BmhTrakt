@@ -9,14 +9,16 @@ using System.Threading.Tasks;
 namespace BmhTrakt;
 
 internal sealed record Preview(ReadResult Read, IReadOnlyList<Change> Changes, string Message,
-    SyncHealth TraktHealth = SyncHealth.Unknown, IReadOnlyList<string>? ResumeLines = null);
+    SyncHealth TraktHealth = SyncHealth.Unknown, IReadOnlyList<string>? ResumeLines = null, bool RetrySuggested = false);
+internal sealed record ManualScan(DateTimeOffset At, string Message, IReadOnlyList<string> Lines);
 internal sealed record ObservedRound(DateTimeOffset At, IReadOnlyList<RecentItem> Items);
 
 internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktClient trakt)
 {
     private readonly SemaphoreSlim gate = new(1, 1);
     internal bool IsBusy => gate.CurrentCount == 0;
-    public Preview? Last { get; private set; }
+    public ManualScan? LastManual => store.GetJson<ManualScan>("last_manual_scan");
+    private int manualRequested;
     public PendingMatches Mappings { get; } = new(store);
     private volatile bool writingPlayback;
     private int playbackRevision;
@@ -33,7 +35,39 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
 
     public async Task<Preview?> RunAsync(ScanTrigger trigger, CancellationToken stop)
     {
-        if (!await gate.WaitAsync(0, stop)) return null;
+        bool manual = trigger == ScanTrigger.Manual;
+        if (manual && Interlocked.Exchange(ref manualRequested, 1) != 0) return null;
+        try
+        {
+            if (manual) await gate.WaitAsync(stop);
+            else if (!await gate.WaitAsync(0, stop)) return null;
+            try
+            {
+                var input = RecentReader.InputStamp;
+                var result = await ScanOnceAsync(trigger, input, stop);
+                if (manual)
+                {
+                    var lines = result.ResumeLines?.ToList() ?? new();
+                    if (result.RetrySuggested && Live)
+                    {
+                        lines.Add("本轮重试（重新读取两端进度）");
+                        var first = result;
+                        result = await ScanOnceAsync(trigger, input, stop);
+                        if (result.ResumeLines is not null) lines.AddRange(result.ResumeLines);
+                        result = result with { Message = $"首次：{first.Message} 重试：{result.Message}", ResumeLines = lines };
+                    }
+                    store.SetJson("last_manual_scan", new ManualScan(DateTimeOffset.Now, result.Message, lines));
+                }
+                return result;
+            }
+            finally { gate.Release(); }
+        }
+        finally { if (manual) Volatile.Write(ref manualRequested, 0); }
+    }
+
+    private async Task<Preview> ScanOnceAsync(ScanTrigger trigger, uint? input, CancellationToken stop)
+    {
+        var lines = new Dictionary<string, string>();
         var read = new ReadResult(false, "本轮失败", Array.Empty<RecentItem>());
         var live = Live;
         try
@@ -73,7 +107,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                         {
                             if (!cloud.TryGetValue(local.Media.Key, out var pause)) continue;
                             var action = ResumeRules.Decide(pause, local.Progress, writes.GetValueOrDefault(local.Media.Key));
-                            if (action != ResumeAction.Export)
+                            if (action != ResumeAction.Export || writes.GetValueOrDefault(local.Media.Key) is { Saved: null })
                                 delta.RemoveAll(c => !c.Inferred && c.Media.Key == local.Media.Key);
                             else if (local.Progress >= 1 && !delta.Any(c => c.Media.Key == local.Media.Key))
                             {
@@ -94,38 +128,42 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                 }
             }
             else if (read.Success) note += " 填写 Trakt Client ID 后可预览判定。";
-            var resume = await ReconcilePlaybackAsync(cloud, latest, writes, trigger, live, RecentReader.InputStamp, now, stop);
+            var resume = await ReconcilePlaybackAsync(cloud, latest, writes, trigger, live, input, now, lines, stop);
             note += resume.Message;
             var pending = Mappings.Read().Length;
             if (pending > 0) note += $" {pending} 条待匹配 Trakt。";
-            Last = new(read, changes, note, ResumeLines: resume.Lines);
+            foreach (var change in changes)
+                lines.TryAdd(change.Media.Key, $"{change.Media.Label} · {(change.Watched ? "已看" : $"续播 {change.Progress:0.##}%")}");
+            if (latest is not null)
+            {
+                foreach (var item in latest.Unmatched) lines.TryAdd(item.Key, $"{item.Display} · 等待匹配");
+                foreach (var item in latest.Items) lines.TryAdd(item.Media.Key, $"{item.Media.Label} · 本机 {item.Progress:0.##}% · 无新增操作");
+            }
+            bool retry = resume.Retry;
+            var health = SyncHealth.Unknown;
             if (live && Live)
             {
                 DraftsChanged?.Invoke();
-                var delivery = await SendPendingAsync(stop);
-                var health = delivery.Health == SyncHealth.Unknown && rounds.Count > 0
+                var delivery = await SendPendingAsync(stop, outcomes: lines, cloudAdvanced: () => retry = true);
+                health = delivery.Health == SyncHealth.Unknown && rounds.Count > 0
                     ? SyncHealth.Healthy : delivery.Health;
-                Last = Last with
-                {
-                    Message = delivery.Message is null ? Last.Message : Last.Message + " " + delivery.Message,
-                    TraktHealth = health
-                };
+                note += $" 已上传 Trakt {delivery.Uploaded} 条。";
+                if (delivery.Message is not null) note += " " + delivery.Message;
             }
-            return Last;
+            return new(read, changes, note, health, lines.Values.ToArray(), retry);
         }
         catch (Exception e) when (!stop.IsCancellationRequested)
         {
-            return Last = new(read, Array.Empty<Change>(), $"{read.Message} {e.Message}",
-                live && Live ? ProblemFor(e) : SyncHealth.Unknown);
+            return new(read, Array.Empty<Change>(), $"{read.Message} {e.Message}",
+                live && Live ? ProblemFor(e) : SyncHealth.Unknown, lines.Values.ToArray());
         }
-        finally { gate.Release(); }
     }
 
-    private async Task<(List<string> Lines, string Message)> ReconcilePlaybackAsync(
+    private async Task<(bool Retry, string Message)> ReconcilePlaybackAsync(
         Dictionary<string, CloudPause> cloud, CatalogResult? latest, Dictionary<string, ResumeWrite> writes,
-        ScanTrigger trigger, bool live, uint? input, DateTimeOffset now, CancellationToken stop)
+        ScanTrigger trigger, bool live, uint? input, DateTimeOffset now, Dictionary<string, string> lines, CancellationToken stop)
     {
-        var resumeLines = new List<string>();
+        bool retry = false;
         int imported = 0, deferred = 0;
         if (live && latest is not null && trakt.IsAuthorized)
         {
@@ -137,23 +175,30 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
         foreach (var pause in cloud.Values)
         {
             var media = pause.Media;
+            void Report(string line) => lines[media.Key] = line;
             var local = localItems?.GetValueOrDefault(media.Key);
             var action = ResumeRules.Decide(pause, local?.Progress, writes.GetValueOrDefault(media.Key));
             var label = $"{media.Label} · 爆米花 {(local is null ? "未知" : $"{local.Progress:0.##}%")} / Trakt {pause.Progress:0.##}%";
-            if (latest is null) { resumeLines.Add(label + " · 等待本机读取"); deferred++; continue; }
+            if (latest is null) { Report(label + " · 等待本机读取"); deferred++; continue; }
+            if (live && Live && local is not null && writes.GetValueOrDefault(media.Key) is { Saved: null } &&
+                action is ResumeAction.Equal or ResumeAction.Export)
+            {
+                writes[media.Key] = new(action == ResumeAction.Equal ? pause.Progress : local.Progress, local.Progress);
+                store.ResolveInterruptedResume(writes, local, action == ResumeAction.Export, now);
+            }
             if (queued.TryGetValue(media.Key, out var outbound) && outbound.Value > pause.Progress + 0.005)
             {
-                resumeLines.Add(label + $" · 本机待发送 {outbound.Value:0.##}%");
+                Report(label + $" · 本机待发送 {outbound.Value:0.##}%");
                 continue;
             }
             if (action == ResumeAction.Equal)
             {
-                if (!live) resumeLines.Add(label + " · 已同步");
+                Report(label + " · 已同步");
                 continue;
             }
-            if (action == ResumeAction.Export) { resumeLines.Add(label + " · 采用本机进度"); continue; }
-            if (action == ResumeAction.MissingId) { resumeLines.Add(label + " · 缺少片源标识"); deferred++; continue; }
-            if (!live || !Live) { resumeLines.Add(label + " · 将写入爆米花"); continue; }
+            if (action == ResumeAction.Export) { Report(label + " · 采用本机进度"); continue; }
+            if (action == ResumeAction.MissingId) { Report(label + " · 缺少片源标识"); deferred++; continue; }
+            if (!live || !Live) { Report(label + " · 将写入爆米花"); continue; }
             try
             {
                 // Persist intent before opening: even an interrupted seek can reorder the recent list.
@@ -181,23 +226,25 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                         store.SaveRound(null, [new(match.Media, progress, progress >= SyncRules.Threshold(match.Media, show, now))], now);
                     }
                 }
-                resumeLines.Add(label + $" · 已保存 {progress:0.##}%");
+                Report(label + $" · 已保存 {progress:0.##}%");
                 imported++;
             }
             catch (Exception error) when (!stop.IsCancellationRequested)
             {
-                resumeLines.Add(label + " · 待处理：" + error.Message);
+                retry |= error is not PlaybackInterrupted && (writingPlayback || error is TimeoutException or System.IO.IOException);
+                Report(label + " · 待处理：" + error.Message);
                 deferred++;
             }
             finally { writingPlayback = false; Interlocked.Increment(ref playbackRevision); }
         }
         var note = cloud.Count == 0 ? "" : live ? $" 云端续播：已写入 {imported}，待处理 {deferred}。" : $" 预览了 {cloud.Count} 条云端续播。";
-        if (deferred > 0 && resumeLines.FirstOrDefault(l => l.Contains("待处理：")) is { } problem)
+        if (deferred > 0 && lines.Values.FirstOrDefault(l => l.Contains("待处理：")) is { } problem)
             note += " " + problem;
-        return (resumeLines, note);
+        return (retry, note);
     }
 
-    public async Task<DeliveryResult> SendPendingAsync(CancellationToken stop, bool acquire = false)
+    public async Task<DeliveryResult> SendPendingAsync(CancellationToken stop, bool acquire = false,
+        Dictionary<string, string>? outcomes = null, Action? cloudAdvanced = null)
     {
         if (acquire) await gate.WaitAsync(stop);
         try
@@ -206,7 +253,14 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
             if (!trakt.IsAuthorized) return new(SyncHealth.AuthorizationRequired, "等待 Trakt 授权。");
             var result = new DeliveryResult(SyncHealth.Unknown);
             Dictionary<string, CloudPause>? cloud = null;
-            foreach (var job in store.Queue())
+            void Record(SyncJob job, string message)
+            {
+                if (outcomes is not null)
+                    outcomes[job.Media.Key] = outcomes.GetValueOrDefault(job.Media.Key, job.Media.Label) + " · " + message;
+            }
+            int uploaded = 0;
+            var jobs = store.Queue();
+            foreach (var job in jobs)
             {
                 if (!Live) break;
                 try
@@ -216,26 +270,34 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                         cloud ??= await trakt.PlaybackAsync(stop);
                         if (cloud.TryGetValue(job.Media.Key, out var pause) && pause.Progress >= job.Value - 0.005)
                         {
+                            if (pause.Progress > job.Value + 0.005) cloudAdvanced?.Invoke();
+                            Record(job, $"Trakt 已有 {pause.Progress:0.##}%");
                             store.Sent(job);
                             continue;
                         }
                     }
                     await trakt.DeliverAsync(job, stop);
                     store.Sent(job);
+                    if (job.Action is "pause" or "watch") uploaded++;
+                    Record(job, job.Action == "pause" ? $"已上传 Trakt {job.Value:0.##}%" : "Trakt 已确认");
                     if (result.Health == SyncHealth.Unknown) result = new(SyncHealth.Healthy);
                 }
                 catch (HttpRequestException e)
                 {
+                    Record(job, "等待重试：" + e.Message);
                     result = new(ProblemFor(e), $"Trakt 暂未保存 · {e.Message}");
                     if (e.StatusCode is null or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or
                         HttpStatusCode.TooManyRequests || (int)e.StatusCode >= 500) break;
                 }
                 catch (Exception e) when (!stop.IsCancellationRequested)
                 {
+                    Record(job, "等待重试：" + e.Message);
                     result = new(SyncHealth.TransferFailure, e.Message);
                 }
             }
-            return result;
+            foreach (var pending in store.Queue())
+                Record(pending, "保留在待发队列");
+            return result with { Uploaded = uploaded };
         }
         finally { if (acquire) gate.Release(); }
     }

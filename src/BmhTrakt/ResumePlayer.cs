@@ -13,6 +13,8 @@ using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsS
 
 namespace BmhTrakt;
 
+internal sealed class PlaybackInterrupted(string message) : InvalidOperationException(message);
+
 internal sealed record VerifiedResume(RecentItem Card, bool LocalLeads);
 
 internal sealed partial class RecentReader
@@ -29,8 +31,16 @@ internal sealed partial class RecentReader
         {
             stop.ThrowIfCancellationRequested();
             if (!live()) throw new InvalidOperationException("已切换到预览模式。");
-            if (!DesktopAvailable() || input is null || LastInput() != input)
-                throw new InvalidOperationException("桌面已锁定或有新的键鼠操作。");
+            if (!DesktopAvailable() || input is null)
+                throw new PlaybackInterrupted("桌面已锁定或无法确认键鼠状态。");
+            var current = LastInput();
+            if (current != input)
+            {
+                if (trigger != ScanTrigger.Manual || current is null || IsClientSurface(GetForegroundWindow()))
+                    throw new PlaybackInterrupted("检测到新的键鼠操作。");
+                // Input in another application between items does not take over BaoMiHua.
+                input = current;
+            }
             if (trigger != ScanTrigger.Manual && unchecked((uint)Environment.TickCount - input.Value) < 2000)
                 throw new InvalidOperationException("正在操作电脑。");
             if (trigger != ScanTrigger.Manual && AutoBlackWait(AutoBlackScreen.Read()) is { } reason)
@@ -59,7 +69,7 @@ internal sealed partial class RecentReader
             {
                 var exe = FindExecutable() ?? throw new FileNotFoundException("找不到爆米花客户端。");
                 LibraryOnly();
-                launched = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
+                launched = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(exe)!, WindowStyle = ProcessWindowStyle.Hidden });
                 for (int i = 0; i < 60 && InspectClient().Activity != ClientActivity.Library; i++)
                 {
                     Guard();
