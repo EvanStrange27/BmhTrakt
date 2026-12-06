@@ -2,6 +2,8 @@ using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Media;
 using System.Windows.Threading;
 using BmhTrakt;
 
@@ -23,10 +25,12 @@ internal static class RatingWindowChecks
                 {
                     foreach (var kind in new[] { Kind.Movie, Kind.Episode, Kind.Season })
                     {
-                        var draft = new Draft(new(kind, 1, "测试条目", Season: 2, Episode: 3));
+                        string title = kind == Kind.Movie ? "测试条目" : new string('长', 30);
+                        var draft = new Draft(new(kind, 1, title, Season: 2, Episode: 3));
                         store.SaveDraft(draft);
                         var window = app.CreateRatingWindow(draft);
                         var elements = Children(window).ToArray();
+                        CheckAudience(window, draft.Media, elements, check);
                         var buttons = elements.OfType<Button>().ToArray();
                         var stars = buttons.Where(b => AutomationProperties.GetName(b).EndsWith(" 星")).ToArray();
                         var submit = buttons.Single(b => Equals(b.Content, "提交评分"));
@@ -67,6 +71,64 @@ internal static class RatingWindowChecks
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         return result.Task;
+    }
+
+    private static void CheckAudience(Window window, Media media, DependencyObject[] elements, Action<bool, string> check)
+    {
+        var panel = elements.OfType<AudienceRatingPanel>().SingleOrDefault();
+        check((panel is not null) == (media.Kind != Kind.Movie), $"{media.Kind} uses the applicable audience header");
+        if (panel is null) return;
+        var ids = Children(panel).OfType<TextBlock>().ToDictionary(AutomationProperties.GetAutomationId);
+        var expected = media.Kind == Kind.Episode ? new[] { "AudienceTrakt", "AudienceImdb" }
+            : new[] { "AudienceTrakt", "AudienceImdb", "AudienceDouban" };
+        check(ids.Keys.SequenceEqual(expected), $"{media.Kind} has one audience row per applicable source");
+        var badge = ((Grid)ids["AudienceImdb"].Parent).Children.OfType<Image>().Single();
+        check(badge.Source.Width == badge.Source.Height && badge.Stretch == Stretch.Uniform &&
+            Children(panel).OfType<Image>().All(icon => icon.Width == 24 && icon.Height == 24),
+            $"{media.Kind} uses equally sized square badges, including the shared IMDb logo");
+        var container = (Grid)panel.Parent;
+        double width = window.MinWidth - 52;
+        container.Measure(new Size(width, 710));
+        container.Arrange(new Rect(0, 0, width, container.DesiredSize.Height));
+        var title = elements.OfType<TextBlock>().Single(text => text.Text == media.Label);
+        check(title.ActualHeight > title.FontSize * 2 && title.ActualWidth <= width - panel.Width,
+            $"{media.Kind} wraps a long title beside the audience rows at minimum width");
+
+        if (media.Kind == Kind.Season)
+        {
+            var pending = ids["AudienceDouban"].Inlines.OfType<Hyperlink>().Single();
+            check(pending.IsEnabled && pending.Inlines.OfType<Run>().Single().Text == "待匹配",
+                "unmapped seasons show an inline Douban match action");
+            panel.LoadAsync(RatingSite.Douban, () => Task.FromResult<AudienceScore?>(new(null)), default).GetAwaiter().GetResult();
+            check(ids["AudienceDouban"].Text == "暂无评分", "a known Douban season can report no votes");
+        }
+        panel.LoadAsync(RatingSite.Trakt, () => Task.FromException<AudienceScore?>(new IOException()), default).GetAwaiter().GetResult();
+        int? count = media.Kind == Kind.Season ? 8 : null;
+        panel.LoadAsync(RatingSite.Imdb, () => Task.FromResult<AudienceScore?>(new(8.75m, count)), default).GetAwaiter().GetResult();
+        check(ids["AudienceTrakt"].Text == "暂不可用" && ids["AudienceImdb"].Text == "8.8" &&
+            Equals(((Grid)ids["AudienceImdb"].Parent).ToolTip,
+                media.Kind == Kind.Season ? "IMDb 本季单集均分（8 集参与计算）" : "IMDb 观众评分"),
+            $"{media.Kind} renders a one-decimal score and isolates a failed provider");
+        container.Measure(new Size(width, 710));
+        container.Arrange(new Rect(0, 0, width, container.DesiredSize.Height));
+        container.UpdateLayout();
+        double iconX = badge.TranslatePoint(new Point(), panel).X;
+        check(ids.Values.All(value =>
+        {
+            var icon = ((Grid)value.Parent).Children.OfType<Image>().Single();
+            double left = icon.TranslatePoint(new Point(), panel).X;
+            double gap = value.TranslatePoint(new Point(), panel).X - left - icon.ActualWidth;
+            return Math.Abs(left - iconX) < 0.5 && Math.Abs(gap - 8) < 0.5;
+        }), $"{media.Kind} keeps the aligned icons eight pixels from their scores, even with a longer status");
+
+        using var stop = new CancellationTokenSource();
+        var pendingRead = new TaskCompletionSource<AudienceScore?>();
+        var loading = panel.LoadAsync(RatingSite.Trakt, () => pendingRead.Task, stop.Token);
+        stop.Cancel();
+        pendingRead.SetResult(new(8.4m));
+        window.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+        loading.GetAwaiter().GetResult();
+        check(ids["AudienceTrakt"].Text == "加载中…", $"{media.Kind} suppresses an arriving result after cancellation");
     }
 
     private static void CheckInbox(string directory, Action<bool, string> check)

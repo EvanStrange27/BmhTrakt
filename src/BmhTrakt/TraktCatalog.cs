@@ -14,6 +14,8 @@ namespace BmhTrakt;
 internal sealed record CatalogResult(IReadOnlyList<ListedItem> Items, Dictionary<int, ShowCatalog> Shows,
     IReadOnlyList<RecentItem> Unmatched);
 
+internal sealed record EpisodeAudience(AudienceScore? Score, string? ImdbId);
+
 internal static class JsonValues
 {
     public static JsonElement Prop(this JsonElement node, string key) =>
@@ -29,6 +31,45 @@ internal static class JsonValues
 internal sealed partial class TraktClient
 {
     private readonly Dictionary<int, (DateTimeOffset Until, ShowCatalog Catalog)> shows = new();
+
+    public async Task<EpisodeAudience> EpisodeAudienceAsync(Media media, CancellationToken stop)
+    {
+        if (media is not { Kind: Kind.Episode, ShowId: > 0, Season: >= 0, Episode: > 0 })
+            throw new InvalidDataException("缺少 Trakt 单集标识。");
+        var path = $"shows/{media.ShowId}/seasons/{media.Season}/episodes/{media.Episode}?extended=full";
+        var episode = await RequestAsync(path, HttpMethod.Get, null, null, stop);
+        var ids = episode.Prop("ids");
+        if (ids.Number("trakt") != media.Id || episode.Number("season") != media.Season ||
+            episode.Number("number") != media.Episode)
+            throw new InvalidDataException("Trakt 返回了其他单集。");
+        return new(ReadAudienceScore(episode), ids.Text("imdb"));
+    }
+
+    public async Task<AudienceScore?> SeasonAudienceAsync(Media media, CancellationToken stop)
+    {
+        if (media is not { Kind: Kind.Season, ShowId: > 0, Season: >= 0 })
+            throw new InvalidDataException("缺少 Trakt 整季标识。");
+        var path = $"shows/{media.ShowId}/seasons/{media.Season}/info?extended=full";
+        var season = await RequestAsync(path, HttpMethod.Get, null, null, stop);
+        if (season.Prop("ids").Number("trakt") != media.Id || season.Number("number") != media.Season)
+            throw new InvalidDataException("Trakt 返回了其他季。");
+        return ReadAudienceScore(season);
+    }
+
+    public async Task<string?> ShowImdbAsync(int showId, CancellationToken stop)
+    {
+        var json = await RequestAsync($"shows/{showId}", HttpMethod.Get, null, null, stop);
+        var ids = json.Prop("ids");
+        return ids.Number("trakt") == showId ? ids.Text("imdb") : null;
+    }
+
+    private static AudienceScore? ReadAudienceScore(JsonElement json) => json.Number("votes") switch
+    {
+        0 => new(null),
+        > 0 when json.Prop("rating") is { ValueKind: JsonValueKind.Number } rating &&
+            rating.TryGetDecimal(out var value) && value is >= 1 and <= 10 => new(value),
+        _ => null
+    };
 
     public async Task<CatalogResult> ResolveAsync(IReadOnlyList<RecentItem> items, CancellationToken stop)
     {

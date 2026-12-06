@@ -221,6 +221,15 @@ try
     using var mock = new MockTrakt();
     using var http = new HttpClient(mock);
     var client = new TraktClient(resumed, http);
+    Check(await client.EpisodeAudienceAsync(three, CancellationToken.None) is
+        { Score.Value: 8.42786m, ImdbId: "tt24018662" }, "episode audience details supply the IMDb ID for older drafts");
+    Check(await client.EpisodeAudienceAsync(four, CancellationToken.None) is { Score: { Value: null } } &&
+        await client.SeasonAudienceAsync(season, CancellationToken.None) is { Value: 8.2202m } &&
+        await client.ShowImdbAsync(100, CancellationToken.None) == "tt10638036", "Trakt distinguishes an unrated episode and a rated season");
+    bool mismatchedEpisode = false;
+    try { await client.EpisodeAudienceAsync(three with { Id = 90 }, CancellationToken.None); }
+    catch (InvalidDataException) { mismatchedEpisode = true; }
+    Check(mismatchedEpisode, "a Trakt rating from another episode cannot enter the header");
     var playback = await client.PlaybackAsync(default);
     Check(playback.Count == 2 && playback["Episode:4"] is { Tmdb: 124834, Media.Season: 1, Media.Episode: 4 }
         && playback["Movie:11"].Tmdb == 55, "movie TMDB and show TMDB identify pauses, independent of episode TMDB");
@@ -363,6 +372,25 @@ internal sealed class MockTrakt : HttpMessageHandler
             if (RejectRefresh) return new(HttpStatusCode.BadRequest);
             const string refresh = "{\"access_token\":\"test-token\",\"refresh_token\":\"rotated\",\"expires_in\":3600}";
             return new(HttpStatusCode.OK) { Content = new StringContent(refresh, Encoding.UTF8, "application/json") };
+        }
+        if (path.StartsWith("/shows/", StringComparison.Ordinal))
+        {
+            if (request.Method != HttpMethod.Get || request.Headers.Authorization is not null ||
+                request.Headers.GetValues("trakt-api-key").Single() != "test-client")
+                throw new InvalidOperationException("incorrect audience lookup authorization");
+            var query = request.RequestUri.Query;
+            string audience = (path, query) switch
+            {
+                ("/shows/100/seasons/1/episodes/3", "?extended=full") =>
+                    """{"season":1,"number":3,"ids":{"trakt":3,"imdb":"tt24018662"},"rating":8.42786,"votes":395}""",
+                ("/shows/100/seasons/1/episodes/4", "?extended=full") =>
+                    """{"season":1,"number":4,"ids":{"trakt":4},"rating":0,"votes":0}""",
+                ("/shows/100/seasons/1/info", "?extended=full") =>
+                    """{"number":1,"ids":{"trakt":201},"rating":8.2202,"votes":754}""",
+                ("/shows/100", "") => """{"ids":{"trakt":100,"imdb":"tt10638036"}}""",
+                _ => throw new InvalidOperationException(path + query)
+            };
+            return new(HttpStatusCode.OK) { Content = new StringContent(audience, Encoding.UTF8, "application/json") };
         }
         if (request.Headers.Authorization?.Parameter != "test-token") throw new InvalidOperationException("incorrect authorization");
         Requests.Add((request.Method.Method, path, body));

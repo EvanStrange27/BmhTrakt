@@ -63,6 +63,15 @@ internal sealed class Ui
     public StackPanel ServiceHeading(string service)
     {
         var row = Row();
+        var icon = ServiceIcon(service);
+        icon.Margin = new Thickness(0, 0, 8, 0);
+        row.Children.Add(icon);
+        row.Children.Add(Label(service, 17));
+        return row;
+    }
+
+    public Image ServiceIcon(string service, double height = 22)
+    {
         if (!ServiceIcons.TryGetValue(service, out var source))
         {
             string file = service switch { "IMDb" => "IMDb.png", "豆瓣" => "Douban.ico", _ => "Trakt.png" };
@@ -74,10 +83,10 @@ internal sealed class Ui
             source.Freeze();
             ServiceIcons.Add(service, source);
         }
-        row.Children.Add(new Image { Width = 22, Height = 22, Source = source, Margin = new Thickness(0, 0, 8, 0),
-            VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false });
-        row.Children.Add(Label(service, 17));
-        return row;
+        var image = new Image { Width = height, Height = height, Source = source,
+            Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
+        RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
+        return image;
     }
 
     public TextBlock Label(string text, int size = 14, bool muted = false) => new()

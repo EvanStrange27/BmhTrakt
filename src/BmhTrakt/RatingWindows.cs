@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -85,8 +86,20 @@ internal sealed partial class TrayApp
         var ui = new Ui();
         var body = ui.Body();
         var heading = media.Kind switch { Kind.Movie => "电影评分", Kind.Season => "整季评分", _ => "单集评分" };
-        body.Children.Add(ui.Label(heading, muted: true));
-        body.Children.Add(ui.Label(media.Label, 24));
+        var headingText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        headingText.Children.Add(ui.Label(heading, muted: true));
+        headingText.Children.Add(ui.Label(media.Label, 24));
+        var header = new Grid();
+        header.ColumnDefinitions.Add(new());
+        header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        header.Children.Add(headingText);
+        var audience = media.Kind == Kind.Movie ? null : new AudienceRatingPanel(ui, media.Kind);
+        if (audience is not null)
+        {
+            Grid.SetColumn(audience, 1);
+            header.Children.Add(audience);
+        }
+        body.Children.Add(header);
         var form = new StackPanel();
         var stars = new WrapPanel { Margin = new Thickness(0, 7, 0, 8) };
         var scoreRow = new DockPanel();
@@ -125,8 +138,11 @@ internal sealed partial class TrayApp
         body.Children.Add(summary);
         var window = ui.Window($"爆米花同步 · {heading}", 622, 710, body);
         bool busy = false;
+        bool matchingDouban = false;
         int? selection = draft.Stars;
         var lifetime = CancellationTokenSource.CreateLinkedTokenSource(exit.Token);
+        var windowStop = lifetime.Token;
+        Task<EpisodeAudience>? episodeDetails = null;
         var buttons = ui.Row();
         var submit = ui.Button("提交评分", primary: true);
         buttons.Children.Add(submit);
@@ -151,11 +167,96 @@ internal sealed partial class TrayApp
             lifetime.Dispose();
             ratingWindows.Remove(key);
         };
+        Task<EpisodeAudience> EpisodeDetails() => episodeDetails ??= trakt.EpisodeAudienceAsync(media, windowStop);
+
+        async Task<AudienceScore?> ReadAudienceAsync(RatingSite site)
+        {
+            if (site == RatingSite.Trakt)
+                return media.Kind == Kind.Episode ? (await EpisodeDetails()).Score : await trakt.SeasonAudienceAsync(media, windowStop);
+            bool seriesPage = media.Kind == Kind.Season && site == RatingSite.Imdb;
+            string? target;
+            if (site == RatingSite.Douban)
+                target = DoubanTarget();
+            else if (seriesPage)
+            {
+                if (media.ShowId is not > 0 || media.Season is not int season) return null;
+                var showId = await trakt.ShowImdbAsync(media.ShowId.Value, windowStop);
+                target = RatingSites.ImdbTitle(showId) is string show ?
+                    show + "episodes/?season=" + season.ToString(CultureInfo.InvariantCulture) : null;
+            }
+            else
+                target = RatingSites.ImdbTitle(store.Get("imdb:" + key)) ?? RatingSites.ImdbTitle(media.Imdb) ??
+                    RatingSites.ImdbTitle((await EpisodeDetails()).ImdbId);
+
+            if (target is null) return null;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(windowStop);
+            timeout.CancelAfter(TimeSpan.FromSeconds(seriesPage ? 120 : 35));
+            var stop = timeout.Token;
+            stop.ThrowIfCancellationRequested();
+            using var browser = new AudienceBrowser(site);
+            await browser.StartAsync(stop);
+            return await browser.ReadAsync(target, seriesPage, stop);
+        }
+
+        string? DoubanTarget() => RatingSite.Douban.Subject(store.FindDraft(key)?.DoubanUrl ?? draft.DoubanUrl);
+        Task LoadAudienceAsync(RatingSite site) => audience?.LoadAsync(site, () => ReadAudienceAsync(site), windowStop)
+            ?? Task.CompletedTask;
+
+        async Task MatchDoubanAsync()
+        {
+            if (busy || matchingDouban || store.CurrentAccount != account || windowStop.IsCancellationRequested) return;
+            matchingDouban = true;
+            summary.Text = "";
+            Refresh();
+            try
+            {
+                var gate = McpGate(RatingSite.Douban);
+                await gate.WaitAsync(windowStop);
+                try
+                {
+                    await using var process = await McpProcess.OpenAsync(RatingSite.Douban, windowStop);
+                    var ratings = new McpRatings(RatingSite.Douban, process.Client);
+                    if (windowStop.IsCancellationRequested || store.CurrentAccount != account) return;
+                    var target = RatingMatchWindow.Choose(window, RatingSite.Douban, media, ratings, windowStop);
+                    if (target is null || windowStop.IsCancellationRequested || store.CurrentAccount != account ||
+                        store.FindDraft(key) is not { } latest) return;
+                    store.SaveDraft(latest with { DoubanUrl = target });
+                    _ = LoadAudienceAsync(RatingSite.Douban);
+                }
+                finally { gate.Release(); }
+            }
+            catch (OperationCanceledException) when (windowStop.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                if (!windowStop.IsCancellationRequested) summary.Text = error.Message;
+            }
+            finally
+            {
+                matchingDouban = false;
+                if (!windowStop.IsCancellationRequested) Refresh();
+            }
+        }
+
+        if (audience is not null)
+        {
+            bool started = false;
+            if (media.Kind == Kind.Season && DoubanTarget() is null)
+                audience.ShowDoubanMatch(() => _ = MatchDoubanAsync());
+            window.Loaded += (_, _) =>
+            {
+                if (started || windowStop.IsCancellationRequested) return;
+                started = true;
+                foreach (var site in audience.Sites)
+                    if (site != RatingSite.Douban || DoubanTarget() is not null) _ = LoadAudienceAsync(site);
+            };
+        }
+
         void Refresh()
         {
             if (store.CurrentAccount != account)
             {
                 form.IsEnabled = save.IsEnabled = submit.IsEnabled = false;
+                audience?.EnableDoubanMatch(false);
                 summary.Text = "Trakt 账号已切换，请重新打开评分。";
                 return;
             }
@@ -183,8 +284,9 @@ internal sealed partial class TrayApp
                     targets.Any(site => site != RatingSite.Imdb && !current.Published(site)) ? "核对 IMDb 并提交其余平台" : "核对 IMDb 评分";
             }
             if (allDone) summary.Text = "评分已提交到所有目标平台。";
-            submit.IsEnabled = !busy && selection.HasValue && !allDone;
+            submit.IsEnabled = !busy && !matchingDouban && selection.HasValue && !allDone;
             form.IsEnabled = save.IsEnabled = !busy;
+            audience?.EnableDoubanMatch(!busy && !matchingDouban);
         }
         for (int i = 1; i <= 10; i++)
         {
@@ -198,7 +300,7 @@ internal sealed partial class TrayApp
 
         async Task SubmitAsync()
         {
-            if (busy || selection is not int score) return;
+            if (busy || matchingDouban || selection is not int score) return;
             if (account != store.CurrentAccount) { summary.Text = "Trakt 账号已切换，请重新打开评分。"; return; }
             if (!runner.Live)
             {
@@ -285,6 +387,7 @@ internal sealed partial class TrayApp
                                     Guard();
                                     if (site == RatingSite.Imdb) store.Set("imdb:" + key, new Uri(target).Segments[^1].Trim('/'));
                                     else store.SaveDraft(store.FindDraft(key)! with { DoubanUrl = target });
+                                    _ = LoadAudienceAsync(site);
                                     await PublishTargetAsync(target);
                                 }
                                 messages.Remove(site);

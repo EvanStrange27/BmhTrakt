@@ -1,8 +1,9 @@
 <Project>
   <PropertyGroup>
-    <Version>1.3.4</Version>
+    <Version>1.3.5</Version>
     <Authors>BmhTrakt contributors</Authors>
     <RepositoryUrl>https://github.com/EvanStrange27/BmhTrakt</RepositoryUrl>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <WebView2EnableCsWinRTProjection>false</WebView2EnableCsWinRTProjection>
   </PropertyGroup>
 </Project>
