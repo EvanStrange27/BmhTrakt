@@ -119,7 +119,15 @@ internal sealed partial class TrayApp : Application
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("退出", null, async (_, _) => await QuitAsync());
         tray.ContextMenuStrip = menu;
-        tray.DoubleClick += async (_, _) => await SyncFromTrayAsync();
+        // NotifyIcon raises MouseDoubleClick on the second press. Start after the user's release.
+        bool doubleClickPending = false;
+        tray.MouseDoubleClick += (_, e) => doubleClickPending = e.Button == Forms.MouseButtons.Left;
+        tray.MouseUp += async (_, e) =>
+        {
+            if (!doubleClickPending || e.Button != Forms.MouseButtons.Left) return;
+            doubleClickPending = false;
+            await SyncFromTrayAsync();
+        };
         tray.Visible = true;
         ResetScanTimer();
         store.RatingsChanged += WakeImdbChecks;

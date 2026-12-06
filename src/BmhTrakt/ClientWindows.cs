@@ -106,12 +106,23 @@ internal sealed partial class RecentReader
     private static bool InputQuiet() => LastInput() is uint input &&
         (!IsClientSurface(GetForegroundWindow()) || unchecked((uint)Environment.TickCount - input) >= 2_000);
 
-    private static bool OwnsView(IntPtr window, IntPtr originalForeground, uint? input)
+    internal static string? ReadInterruption(bool validWindow, uint? initialInput, uint? currentInput,
+        bool clientForeground, bool placementChanged)
     {
-        var foreground = GetForegroundWindow();
-        if (window != IntPtr.Zero && !IsWindow(window)) return false;
-        if (LastInput() == input) return true;
-        return !IsClientSurface(foreground) && (foreground != originalForeground || !IsClientSurface(originalForeground));
+        if (!validWindow) return "爆米花窗口已关闭或切换，稍后读取。";
+        if (initialInput is null || currentInput is null) return "暂时无法确认键鼠状态，稍后读取。";
+        // WinUI can settle its window placement asynchronously after ShowWindow.
+        if (currentInput == initialInput) return null;
+        if (clientForeground) return "检测到爆米花前台有新的键鼠输入，稍后读取。";
+        return placementChanged ? "爆米花窗口位置和键鼠状态已改变，稍后读取。" : null;
+    }
+
+    private static string? ViewInterruption(IntPtr window, uint? input, WindowPlacement? expected = null)
+    {
+        var current = LastInput();
+        bool changed = current != input;
+        return ReadInterruption(window == IntPtr.Zero || IsWindow(window), input, current,
+            changed && IsClientSurface(GetForegroundWindow()), changed && expected.HasValue && Placement(window) != expected);
     }
 
     private readonly record struct TabIdentity(string Id, string Name)
@@ -130,11 +141,10 @@ internal sealed partial class RecentReader
     private readonly record struct WindowState(WindowPlacement Placement, bool Visible, TabIdentity? Tab = null);
     private const int ShowMinimized = 2, ShowMinimizedWithoutActivation = 7;
 
-    private static string? RestoreWindow(IntPtr window, WindowState original, TabIdentity? selectedByReader)
+    private static string? RestoreWindow(IntPtr window, WindowState original, TabIdentity? selectedByReader, bool restorePlacement = true)
     {
         if (!IsWindow(window) || InspectClient().Activity == ClientActivity.Playing) return null;
         string? problem = null;
-        bool restorePlacement = true;
         try
         {
             if (selectedByReader.HasValue && original.Tab.HasValue)
@@ -175,7 +185,7 @@ internal sealed partial class RecentReader
         return problem;
     }
 
-    private static string? CloseLaunched(Process process, IntPtr foreground, uint? input)
+    private static string? CloseLaunched(Process process, uint? input)
     {
         for (int i = 0; i <= 32 && !process.HasExited; i++)
         {
@@ -193,7 +203,7 @@ internal sealed partial class RecentReader
                     return false;
                 }, IntPtr.Zero);
             }
-            if (!OwnsView(library, foreground, input)) return null;
+            if (ViewInterruption(library, input) is not null) return null;
             if (library != IntPtr.Zero)
             {
                 PostMessage(library, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE

@@ -38,8 +38,7 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
             if (client.Activity == ClientActivity.Playing) return Unavailable("检测到爆米花播放界面，等待播放退出。");
             var window = client.Library;
             var input = LastInput();
-            var originalForeground = GetForegroundWindow();
-            bool CanRestoreScroll() => OwnsView(window, originalForeground, input);
+            bool CanRestoreScroll() => ViewInterruption(window, input) is null;
             if (window != IntPtr.Zero && IsWindowVisible(window) && ReadPage(window, stop, () => DesktopAvailable() &&
                     CanRestoreScroll() && (trigger != ScanTrigger.Scheduled || LastInput() == input || GetForegroundWindow() != window),
                     CanRestoreScroll, trigger != ScanTrigger.Scheduled || GetForegroundWindow() != window) is { } background)
@@ -49,7 +48,7 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
             if (trigger == ScanTrigger.Scheduled && AutoBlackWait(AutoBlackScreen.Read()) is { } waiting)
                 return Unavailable(waiting);
             if (client.Activity == ClientActivity.Unknown) return Unavailable("爆米花窗口暂未就绪，稍后读取。");
-            return Recover(client, trigger, stop);
+            return Recover(client, trigger, input, stop);
         }
         catch (Exception e) when (e is ElementNotAvailableException or InvalidOperationException or COMException
             or System.ComponentModel.Win32Exception)
@@ -58,23 +57,22 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
         }
     }
 
-    private ReadResult Recover(ClientSnapshot client, ScanTrigger trigger, CancellationToken stop)
+    private ReadResult Recover(ClientSnapshot client, ScanTrigger trigger, uint? initialInput, CancellationToken stop)
     {
         var window = client.Library;
         var previousForeground = GetForegroundWindow();
-        var initialInput = LastInput();
         WindowState? saved = null;
         WindowPlacement? temporaryPlacement = null;
         Process? launched = null;
         TabIdentity? recentTab = null;
         bool changedTab = false;
-        bool MayRestoreView() => OwnsView(window, previousForeground, initialInput)
-            && (!temporaryPlacement.HasValue || temporaryPlacement == Placement(window));
+        bool changedVisibility = false;
+        bool MayRestoreView() => ViewInterruption(window, initialInput, temporaryPlacement) is null;
 
         string? WaitReason()
         {
             if (!DesktopAvailable()) return "桌面未解锁，等待下轮检查。";
-            if (!MayRestoreView()) return "爆米花窗口已由你接管，稍后读取。";
+            if (ViewInterruption(window, initialInput, temporaryPlacement) is { } interruption) return interruption;
             if (trigger == ScanTrigger.Scheduled)
             {
                 if (initialInput is null || LastInput() != initialInput) return "键鼠状态发生变化，已结束读取。";
@@ -118,6 +116,7 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
             if (WaitReason() is { } beforeSelect) return Unavailable(beforeSelect);
             if (IsIconic(window) || !IsWindowVisible(window))
             {
+                changedVisibility = true;
                 ShowWindow(window, 4); // SW_SHOWNOACTIVATE
                 temporaryPlacement = Placement(window);
             }
@@ -166,9 +165,9 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
             try
             {
                 if (launched is not null)
-                    restoreIssue = CloseLaunched(launched, previousForeground, initialInput);
+                    restoreIssue = CloseLaunched(launched, initialInput);
                 else if (saved is { } original && MayRestoreView())
-                    restoreIssue = RestoreWindow(window, original, changedTab ? recentTab : null);
+                    restoreIssue = RestoreWindow(window, original, changedTab ? recentTab : null, changedVisibility);
             }
             catch (Exception e) when (e is ElementNotAvailableException or InvalidOperationException or COMException
                 or System.ComponentModel.Win32Exception)

@@ -107,6 +107,15 @@ Check(RecentReader.AutoBlackWait(AutoBlackState.Black) is null &&
     RecentReader.AutoBlackWait(AutoBlackState.Bright) is not null &&
     RecentReader.AutoBlackWait(AutoBlackState.Unavailable) is not null, "automatic recovery requires a confirmed AutoBlack blackout");
 
+Check(RecentReader.ReadInterruption(true, 41, 41, true, true) is null,
+    "automatic window placement changes during a manual read cannot establish user input");
+Check(RecentReader.ReadInterruption(true, 41, 42, true, false) is not null &&
+    RecentReader.ReadInterruption(true, 41, 42, false, false) is null &&
+    RecentReader.ReadInterruption(true, 41, 42, false, true) is not null,
+    "yield on new client input or a concurrent move, allow unrelated input");
+Check(RecentReader.ReadInterruption(false, 41, 41, true, false) is not null &&
+    RecentReader.ReadInterruption(true, null, null, true, false) is not null,
+    "closed windows and unknown input cannot pass the ownership check");
 var schedule = new ScanSchedule();
 Check(ScanSchedule.DefaultMinutes == 60 && ScanSchedule.TryMinutes(" 45 ", out var minutes) && minutes == 45
     && new[] { "", "0", "-1", "1.5", "2147483648" }.All(value => !ScanSchedule.TryMinutes(value, out _)),

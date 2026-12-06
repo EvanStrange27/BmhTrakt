@@ -232,7 +232,7 @@ internal sealed partial class RecentReader
                 // Only close the window from this library process while input ownership is unchanged.
                 if (requested && libraryProcess.HasValue && InspectClient(processOnly: libraryProcess).Player is var opened &&
                     opened != IntPtr.Zero && (!owned || opened == player)) ClosePlayer(opened);
-                if (launched is not null) CloseLaunched(launched, foreground, input);
+                if (launched is not null) CloseLaunched(launched, input);
                 else if (original is { } state && InspectClient().Activity == ClientActivity.Library)
                     RestoreWindow(initial.Library, state, null);
                 if (foreground != IntPtr.Zero && IsClientSurface(GetForegroundWindow()) && foreground != GetForegroundWindow())
