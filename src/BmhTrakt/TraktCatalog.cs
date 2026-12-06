@@ -156,7 +156,8 @@ internal sealed partial class TraktClient
     {
         var now = DateTimeOffset.UtcNow;
         if (shows.TryGetValue(title.Id, out var cached) && cached.Until > now) return cached.Catalog;
-        var status = (await RequestAsync($"shows/{title.Id}?extended=full", HttpMethod.Get, null, null, stop)).Text("status");
+        var details = await RequestAsync($"shows/{title.Id}?extended=full", HttpMethod.Get, null, null, stop);
+        var status = details.Text("status");
         var seasons = await RequestAsync($"shows/{title.Id}/seasons?extended=full,episodes", HttpMethod.Get, null, null, stop);
         var episodes = new List<Media>();
         foreach (var season in seasons.Items())
@@ -182,7 +183,8 @@ internal sealed partial class TraktClient
             var last = episodes.Where(ep => ep.Season > 0 && ep.Aired <= now).OrderBy(ep => ep.Season).ThenBy(ep => ep.Episode).LastOrDefault();
             if (last is not null) episodes[episodes.IndexOf(last)] = last with { EpisodeType = "series_finale" };
         }
-        var catalog = new ShowCatalog(status is "returning series" or "continuing" or "in production" or "upcoming", episodes);
+        var catalog = new ShowCatalog(status is "returning series" or "continuing" or "in production" or "upcoming",
+            episodes, details.Prop("ids").Text("imdb") ?? title.Imdb);
         shows[title.Id] = (now.AddMinutes(30), catalog);
         return catalog;
     }

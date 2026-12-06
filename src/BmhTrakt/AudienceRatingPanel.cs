@@ -77,17 +77,23 @@ internal sealed class AudienceRatingPanel : StackPanel
         if (doubanMatch is not null) doubanMatch.IsEnabled = enabled;
     }
 
-    public async Task LoadAsync(RatingSite site, Func<Task<AudienceScore?>> read, CancellationToken stop)
+    public async Task LoadAsync(RatingSite site, Func<Task<AudienceScore?>> read, CancellationToken stop, AudienceScore? cached = null)
     {
         if (stop.IsCancellationRequested) return;
         var row = rows[site];
         int version = ++row.LoadVersion;
         if (site == RatingSite.Douban) doubanMatch = null;
-        row.Show("加载中…");
+        if (cached is null) row.Show("加载中…");
+        else ShowScore(row, cached);
         AudienceScore? score;
         try { score = await read(); }
         catch (Exception) { score = null; }
         if (stop.IsCancellationRequested || version != row.LoadVersion) return;
+        ShowScore(row, score ?? cached);
+    }
+
+    private static void ShowScore(RatingRow row, AudienceScore? score)
+    {
         string text = score?.Value is decimal value
             ? Math.Round(value, 1, MidpointRounding.AwayFromZero).ToString("0.0", CultureInfo.InvariantCulture)
             : score is null ? "暂不可用" : "暂无评分";

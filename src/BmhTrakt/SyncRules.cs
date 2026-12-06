@@ -38,7 +38,7 @@ internal sealed record Media(Kind Kind, int Id, string Title, int? Year = null, 
 }
 
 internal sealed record ListedItem(Media Media, double Progress);
-internal sealed record ShowCatalog(bool Ongoing, IReadOnlyList<Media> Episodes);
+internal sealed record ShowCatalog(bool Ongoing, IReadOnlyList<Media> Episodes, string? Imdb = null);
 internal sealed record Change(Media Media, double Progress, bool Watched, bool Inferred = false);
 internal sealed record SyncJob(Media Media, string Action, double Value, DateTimeOffset At, bool Inferred = false)
 {

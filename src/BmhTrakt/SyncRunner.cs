@@ -9,7 +9,8 @@ using System.Threading.Tasks;
 namespace BmhTrakt;
 
 internal sealed record Preview(ReadResult Read, IReadOnlyList<Change> Changes, string Message,
-    SyncHealth TraktHealth = SyncHealth.Unknown, IReadOnlyList<string>? ResumeLines = null, bool RetrySuggested = false);
+    SyncHealth TraktHealth = SyncHealth.Unknown, IReadOnlyList<string>? ResumeLines = null, bool RetrySuggested = false,
+    IReadOnlyList<AudienceCandidate>? AudienceCandidates = null);
 internal sealed record ManualScan(DateTimeOffset At, string Message, IReadOnlyList<string> Lines);
 internal sealed record ObservedRound(DateTimeOffset At, IReadOnlyList<RecentItem> Items);
 
@@ -59,7 +60,14 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                             var first = result;
                             result = await ScanOnceAsync(trigger, input, stop);
                             if (result.ResumeLines is not null) lines.AddRange(result.ResumeLines);
-                            result = result with { Message = $"首次：{first.Message} 重试：{result.Message}", ResumeLines = lines };
+                            result = result with
+                            {
+                                Message = $"首次：{first.Message} 重试：{result.Message}",
+                                ResumeLines = lines,
+                                AudienceCandidates = (first.AudienceCandidates ?? []).Concat(result.AudienceCandidates ?? [])
+                                    .OrderBy(candidate => candidate.Priority)
+                                    .DistinctBy(candidate => candidate.Media.Key).ToArray()
+                            };
                         }
                         result = result with { ResumeLines = lines };
                     }
@@ -87,6 +95,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
         {
             read = await Task.Run(() => reader.Read(trigger, stop), stop);
             var changes = new List<Change>();
+            var newDrafts = new List<Media>();
             var note = read.Message;
             var now = DateTimeOffset.UtcNow;
             var rounds = live ? store.GetJson<List<ObservedRound>>("unprocessed") ?? new() : new List<ObservedRound>();
@@ -102,6 +111,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
             var watched = trakt.IsAuthorized ? await trakt.WatchedEpisodesAsync(cached, stop) : new WatchedEpisodes("", []);
             if (trakt.IsAuthorized && live && Live) store.ApplyWatchedEpisodes(watched, watched != cached, writes);
             CatalogResult? latest = null;
+            IReadOnlyList<ListedItem>? previous = null;
             if (rounds.Count > 0 && trakt.ClientId is not null)
             {
                 var key = live ? "baseline" : "preview_baseline";
@@ -119,6 +129,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                     if (read.Success && i == rounds.Count - 1)
                     {
                         latest = catalog;
+                        previous = prior;
                         foreach (var local in catalog.Items)
                         {
                             if (watched.Contains(local.Media) || !cloud.TryGetValue(local.Media.Key, out var pause)) continue;
@@ -136,7 +147,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                     changes.AddRange(delta);
                     var snapshot = hasSnapshot ? SyncRules.NextBaseline(prior, catalog.Items)
                         .Select(i => watched.Contains(i.Media) ? i with { Progress = 100 } : i).ToArray() : null;
-                    if (live) store.SaveRound(snapshot, delta, round.At, rounds.Skip(i + 1).ToArray());
+                    if (live) newDrafts.AddRange(store.SaveRound(snapshot, delta, round.At, rounds.Skip(i + 1).ToArray()));
                     else if (snapshot is not null) store.SetJson(key, snapshot);
                     if (snapshot is not null)
                     {
@@ -154,7 +165,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                     .Where(e => watched.Contains(e) && cached?.Contains(e) != true))
                     lines[episode.Key] = episode.Label + " · Trakt 已看完";
             }
-            var resume = await ReconcilePlaybackAsync(cloud, watched, latest, writes, trigger, live, input, now, lines, stop);
+            var resume = await ReconcilePlaybackAsync(cloud, watched, latest, writes, trigger, live, input, now, lines, newDrafts, stop);
             note += resume.Message;
             var pending = Mappings.Read().Length;
             if (pending > 0) note += $" {pending} 条待匹配 Trakt。";
@@ -176,7 +187,8 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                 note += $" 已上传 Trakt {delivery.Uploaded} 条。";
                 if (delivery.Message is not null) note += " " + delivery.Message;
             }
-            return new(read, changes, note, health, lines.Values.ToArray(), retry);
+            var candidates = latest is null ? null : AudiencePrefetch.Select(newDrafts, previous, latest, watched, now);
+            return new(read, changes, note, health, lines.Values.ToArray(), retry, candidates);
         }
         catch (Exception e) when (!stop.IsCancellationRequested)
         {
@@ -187,7 +199,8 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
 
     private async Task<(bool Retry, string Message)> ReconcilePlaybackAsync(
         Dictionary<string, CloudPause> cloud, WatchedEpisodes watched, CatalogResult? latest, Dictionary<string, ResumeWrite> writes,
-        ScanTrigger trigger, bool live, uint? input, DateTimeOffset now, Dictionary<string, string> lines, CancellationToken stop)
+        ScanTrigger trigger, bool live, uint? input, DateTimeOffset now, Dictionary<string, string> lines,
+        List<Media> newDrafts, CancellationToken stop)
     {
         bool retry = false;
         int imported = 0, deferred = 0;
@@ -256,7 +269,8 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                     if (match is not null && Live)
                     {
                         var show = resolved.Shows.GetValueOrDefault(media.ShowId ?? -1);
-                        store.SaveRound(null, [new(match.Media, progress, progress >= SyncRules.Threshold(match.Media, show, now))], now);
+                        newDrafts.AddRange(store.SaveRound(null,
+                            [new(match.Media, progress, progress >= SyncRules.Threshold(match.Media, show, now))], now));
                     }
                 }
                 Report(label + $" · 已保存 {progress:0.##}%");

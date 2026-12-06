@@ -26,6 +26,7 @@ internal sealed partial class TrayApp : Application
     private readonly RecentReader reader;
     private readonly TraktClient trakt;
     private readonly SyncRunner runner;
+    private readonly AudienceCache audienceCache;
     private readonly Forms.NotifyIcon tray;
     private readonly System.Drawing.Icon icon;
     private readonly DispatcherTimer timer;
@@ -71,6 +72,7 @@ internal sealed partial class TrayApp : Application
         trakt = new(store, http);
         runner = new(store, reader, trakt);
         runner.DraftsChanged += NotifyPending;
+        audienceCache = new(store, TimeProvider.System, AudienceBrowser.ReadTargetAsync, exit.Token);
         icon = new(Path.Combine(AppContext.BaseDirectory, "Sync.ico"), Forms.SystemInformation.SmallIconSize);
         tray = new() { Icon = icon, Text = "爆米花 ↔ Trakt" };
         scanMinutes = ScanSchedule.TryMinutes(store.Get(ScanSchedule.IntervalKey), out int saved) ? saved : ScanSchedule.DefaultMinutes;
@@ -172,6 +174,7 @@ internal sealed partial class TrayApp : Application
     private async Task<ReadResult?> ScanAsync(ScanTrigger trigger)
     {
         if (stopping) return null;
+        var account = store.CurrentAccount;
         try
         {
             var result = await runner.RunAsync(trigger, exit.Token);
@@ -191,6 +194,17 @@ internal sealed partial class TrayApp : Application
                 ObserveIncident("source", source);
                 ObserveIncident("trakt", result.TraktHealth);
             }
+            if (result.AudienceCandidates is { } candidates)
+                _ = Dispatcher.InvokeAsync(async () =>
+                {
+                    if (stopping || store.CurrentAccount != account) return;
+                    try
+                    {
+                        audienceCache.Enqueue(candidates);
+                        await audienceCache.DrainAsync();
+                    }
+                    catch (Exception error) { Trace.TraceWarning("预载观众评分失败：{0}", error.Message); }
+                }, DispatcherPriority.Background);
             return result.Read;
         }
         catch (OperationCanceledException) when (exit.IsCancellationRequested) { }

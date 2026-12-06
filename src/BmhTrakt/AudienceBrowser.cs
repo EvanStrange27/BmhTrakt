@@ -51,6 +51,16 @@ internal sealed class AudienceBrowser : IDisposable
         };
     }
 
+    public static async Task<AudienceScore?> ReadTargetAsync(AudienceTarget target, CancellationToken stop)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        timeout.CancelAfter(TimeSpan.FromSeconds(target.IsImdbSeason ? 120 : 35));
+        timeout.Token.ThrowIfCancellationRequested();
+        using var browser = new AudienceBrowser(target.Site);
+        await browser.StartAsync(timeout.Token);
+        return await browser.ReadAsync(target.Url, target.IsImdbSeason, timeout.Token);
+    }
+
     public async Task<AudienceScore?> ReadAsync(string target, bool season, CancellationToken stop)
     {
         if (!IsSiteUrl(target) || (season ? site != RatingSite.Imdb : target != site.Subject(target))) return null;

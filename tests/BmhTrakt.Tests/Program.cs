@@ -334,6 +334,7 @@ finally
 }
 await ResumeChecks.RunAsync(Check);
 await ManualBatchChecks.RunAsync(Check);
+await AudienceCacheChecks.RunAsync(Check);
 ImdbVerificationChecks.Run(Check);
 await McpRatingChecks.RunAsync(Check);
 await ImdbEdgeLoginChecks.RunAsync(Check);

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -169,38 +168,31 @@ internal sealed partial class TrayApp
         };
         Task<EpisodeAudience> EpisodeDetails() => episodeDetails ??= trakt.EpisodeAudienceAsync(media, windowStop);
 
-        async Task<AudienceScore?> ReadAudienceAsync(RatingSite site)
+        async Task<AudienceTarget?> ResolveImdbTargetAsync()
         {
-            if (site == RatingSite.Trakt)
-                return media.Kind == Kind.Episode ? (await EpisodeDetails()).Score : await trakt.SeasonAudienceAsync(media, windowStop);
-            bool seriesPage = media.Kind == Kind.Season && site == RatingSite.Imdb;
-            string? target;
-            if (site == RatingSite.Douban)
-                target = DoubanTarget();
-            else if (seriesPage)
-            {
-                if (media.ShowId is not > 0 || media.Season is not int season) return null;
-                var showId = await trakt.ShowImdbAsync(media.ShowId.Value, windowStop);
-                target = RatingSites.ImdbTitle(showId) is string show ?
-                    show + "episodes/?season=" + season.ToString(CultureInfo.InvariantCulture) : null;
-            }
-            else
-                target = RatingSites.ImdbTitle(store.Get("imdb:" + key)) ?? RatingSites.ImdbTitle(media.Imdb) ??
-                    RatingSites.ImdbTitle((await EpisodeDetails()).ImdbId);
-
-            if (target is null) return null;
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(windowStop);
-            timeout.CancelAfter(TimeSpan.FromSeconds(seriesPage ? 120 : 35));
-            var stop = timeout.Token;
-            stop.ThrowIfCancellationRequested();
-            using var browser = new AudienceBrowser(site);
-            await browser.StartAsync(stop);
-            return await browser.ReadAsync(target, seriesPage, stop);
+            if (media.Kind == Kind.Season && media.ShowId is not > 0) return null;
+            var imdb = media.Kind == Kind.Episode ? (await EpisodeDetails()).ImdbId :
+                await trakt.ShowImdbAsync(media.ShowId!.Value, windowStop);
+            windowStop.ThrowIfCancellationRequested();
+            audienceCache.RememberImdb(media, imdb);
+            return audienceCache.ImdbTarget(media);
         }
 
-        string? DoubanTarget() => RatingSite.Douban.Subject(store.FindDraft(key)?.DoubanUrl ?? draft.DoubanUrl);
-        Task LoadAudienceAsync(RatingSite site) => audience?.LoadAsync(site, () => ReadAudienceAsync(site), windowStop)
-            ?? Task.CompletedTask;
+        Task LoadAudienceAsync(RatingSite site)
+        {
+            if (audience is null || windowStop.IsCancellationRequested) return Task.CompletedTask;
+            if (site == RatingSite.Trakt)
+                return audience.LoadAsync(site, async () => media.Kind == Kind.Episode
+                    ? (await EpisodeDetails()).Score : await trakt.SeasonAudienceAsync(media, windowStop), windowStop);
+
+            var target = site == RatingSite.Douban ? audienceCache.DoubanTarget(media) : audienceCache.ImdbTarget(media);
+            var cached = target is null ? null : audienceCache.GetCached(target)?.Score;
+            return audience.LoadAsync(site, async () =>
+            {
+                var resolved = target ?? (site == RatingSite.Imdb ? await ResolveImdbTargetAsync() : null);
+                return resolved is null ? null : await audienceCache.GetAsync(resolved, windowStop);
+            }, windowStop, cached);
+        }
 
         async Task MatchDoubanAsync()
         {
@@ -240,14 +232,14 @@ internal sealed partial class TrayApp
         if (audience is not null)
         {
             bool started = false;
-            if (media.Kind == Kind.Season && DoubanTarget() is null)
+            if (media.Kind == Kind.Season && audienceCache.DoubanTarget(media) is null)
                 audience.ShowDoubanMatch(() => _ = MatchDoubanAsync());
             window.Loaded += (_, _) =>
             {
                 if (started || windowStop.IsCancellationRequested) return;
                 started = true;
                 foreach (var site in audience.Sites)
-                    if (site != RatingSite.Douban || DoubanTarget() is not null) _ = LoadAudienceAsync(site);
+                    if (site != RatingSite.Douban || audienceCache.DoubanTarget(media) is not null) _ = LoadAudienceAsync(site);
             };
         }
 

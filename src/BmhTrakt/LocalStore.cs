@@ -28,6 +28,13 @@ internal sealed class LocalStore : IDisposable
             CREATE TABLE IF NOT EXISTS outbox (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS drafts (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS finishes (key TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS audience_scores (
+                site INTEGER NOT NULL, target TEXT NOT NULL, payload TEXT NOT NULL, fetched_at INTEGER NOT NULL,
+                PRIMARY KEY (site, target)
+            );
+            CREATE TABLE IF NOT EXISTS audience_imdb_ids (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL, saved_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS account_archive (
                 account TEXT NOT NULL, source TEXT NOT NULL, key TEXT NOT NULL, payload TEXT,
                 PRIMARY KEY (account, source, key)
@@ -95,6 +102,50 @@ internal sealed class LocalStore : IDisposable
 
     public void SetJson<T>(string key, T value) => Set(key, JsonSerializer.Serialize(value));
 
+    public CachedAudienceScore? GetAudienceScore(AudienceTarget target)
+    {
+        lock (gate)
+        {
+            using var query = Command("SELECT payload, fetched_at FROM audience_scores WHERE site=$site AND target=$target",
+                null, ("$site", (int)target.Site), ("$target", target.Url));
+            using var row = query.ExecuteReader();
+            if (!row.Read() || JsonSerializer.Deserialize<AudienceScore>(row.GetString(0)) is not { } score) return null;
+            return new(score, DateTimeOffset.FromUnixTimeMilliseconds(row.GetInt64(1)));
+        }
+    }
+
+    public void SaveAudienceScore(AudienceTarget target, AudienceScore score, DateTimeOffset now)
+    {
+        lock (gate)
+            Write("""
+                INSERT INTO audience_scores VALUES ($site,$target,$score,$at)
+                ON CONFLICT (site,target) DO UPDATE SET payload=excluded.payload,fetched_at=excluded.fetched_at
+                WHERE excluded.fetched_at >= audience_scores.fetched_at
+                """, null, ("$site", (int)target.Site), ("$target", target.Url),
+                ("$score", JsonSerializer.Serialize(score)), ("$at", now.ToUnixTimeMilliseconds()));
+    }
+
+    public string? GetAudienceImdbId(string key)
+    {
+        lock (gate) return Scalar("SELECT value FROM audience_imdb_ids WHERE key=$key", key);
+    }
+
+    public void SaveAudienceImdbId(string key, string id, DateTimeOffset now)
+    {
+        lock (gate)
+            Write("""
+                INSERT INTO audience_imdb_ids VALUES ($key,$id,$at)
+                ON CONFLICT (key) DO UPDATE SET value=excluded.value,saved_at=excluded.saved_at
+                """, null, ("$key", key), ("$id", id), ("$at", now.ToUnixTimeMilliseconds()));
+    }
+
+    public void PruneAudienceScores(DateTimeOffset cutoff)
+    {
+        lock (gate)
+            Write("DELETE FROM audience_scores WHERE fetched_at <= $at; DELETE FROM audience_imdb_ids WHERE saved_at <= $at",
+                null, ("$at", cutoff.ToUnixTimeMilliseconds()));
+    }
+
     public string? CurrentAccount => Get("account");
 
     public void SetAccount(string account, string? authorization = null)
@@ -131,10 +182,10 @@ internal sealed class LocalStore : IDisposable
         if (switched) { MigrateImdbChecks(); RatingsChanged?.Invoke(); }
     }
 
-    public void SaveRound(IReadOnlyList<ListedItem>? snapshot, IReadOnlyList<Change> changes, DateTimeOffset now,
+    public IReadOnlyList<Media> SaveRound(IReadOnlyList<ListedItem>? snapshot, IReadOnlyList<Change> changes, DateTimeOffset now,
         IReadOnlyList<ObservedRound>? remaining = null)
     {
-        bool addedDrafts = false;
+        var addedDrafts = new List<Media>();
         lock (gate)
         {
             using var tx = db.BeginTransaction();
@@ -148,10 +199,8 @@ internal sealed class LocalStore : IDisposable
                     if (Write("INSERT OR IGNORE INTO finishes VALUES ($key)", tx, ("$key", media.Key)) == 0) continue;
                     Write("DELETE FROM outbox WHERE key=$key", tx, ("$key", "pause:" + media.Key));
                     Enqueue(new(media, "watch", 0, now, change.Inferred), tx);
-                    AddDraft(new(media), tx);
-                    addedDrafts = true;
-                    if (SyncRules.SeasonInvitation(media) is { } season)
-                        AddDraft(new(season), tx);
+                    if (AddDraft(new(media), tx)) addedDrafts.Add(media);
+                    if (SyncRules.SeasonInvitation(media) is { } season && AddDraft(new(season), tx)) addedDrafts.Add(season);
                 }
                 else if (Scalar("SELECT key FROM finishes WHERE key=$key", media.Key, tx) is null)
                 {
@@ -160,7 +209,8 @@ internal sealed class LocalStore : IDisposable
             }
             tx.Commit();
         }
-        if (addedDrafts) RatingsChanged?.Invoke();
+        if (addedDrafts.Count != 0) RatingsChanged?.Invoke();
+        return addedDrafts;
     }
 
     public void ApplyWatchedEpisodes(WatchedEpisodes watched, bool historyChanged, Dictionary<string, ResumeWrite> writes)
@@ -222,8 +272,8 @@ internal sealed class LocalStore : IDisposable
         }
     }
 
-    private void AddDraft(Draft draft, SqliteTransaction tx) => Write(
-        "INSERT OR IGNORE INTO drafts VALUES ($key,$p)", tx, ("$key", draft.Media.Key), ("$p", JsonSerializer.Serialize(draft)));
+    private bool AddDraft(Draft draft, SqliteTransaction tx) => Write(
+        "INSERT OR IGNORE INTO drafts VALUES ($key,$p)", tx, ("$key", draft.Media.Key), ("$p", JsonSerializer.Serialize(draft))) != 0;
 
     public void SaveDraft(Draft draft)
     {

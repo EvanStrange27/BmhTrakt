@@ -129,6 +129,13 @@ internal static class RatingWindowChecks
         window.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
         loading.GetAwaiter().GetResult();
         check(ids["AudienceTrakt"].Text == "加载中…", $"{media.Kind} suppresses an arriving result after cancellation");
+        var refresh = new TaskCompletionSource<AudienceScore?>();
+        var refreshing = panel.LoadAsync(RatingSite.Imdb, () => refresh.Task, default, new(8.4m));
+        check(ids["AudienceImdb"].Text == "8.4", $"{media.Kind} displays cached score before refresh completes");
+        refresh.SetException(new IOException());
+        window.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+        refreshing.GetAwaiter().GetResult();
+        check(ids["AudienceImdb"].Text == "8.4", $"{media.Kind} keeps cached score after refresh fails");
     }
 
     private static void CheckInbox(string directory, Action<bool, string> check)
