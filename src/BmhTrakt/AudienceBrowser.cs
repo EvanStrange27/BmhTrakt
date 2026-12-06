@@ -47,7 +47,7 @@ internal sealed class AudienceBrowser : IDisposable
         Core.LaunchingExternalUriScheme += (_, args) => args.Cancel = true;
         Core.NavigationStarting += (_, args) =>
         {
-            if (args.Uri != "about:blank" && !IsSiteUrl(args.Uri)) args.Cancel = true;
+            if (args.Uri != "about:blank" && !IsSiteUrl(args.Uri) && !IsDoubanVerification(args.Uri)) args.Cancel = true;
         };
     }
 
@@ -77,11 +77,19 @@ internal sealed class AudienceBrowser : IDisposable
         uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort && uri.UserInfo.Length == 0 &&
         (site == RatingSite.Imdb ? uri.IdnHost is "www.imdb.com" or "imdb.com" : uri.IdnHost == "movie.douban.com");
 
+    private bool IsDoubanVerification(string url) => site == RatingSite.Douban &&
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps &&
+        uri.IsDefaultPort && uri.UserInfo.Length == 0 && uri.IdnHost == "sec.douban.com";
+
     private async Task VisitAsync(string url, CancellationToken stop)
     {
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ulong? navigation = null;
         void Start(object? _, CoreWebView2NavigationStartingEventArgs args) => navigation = args.NavigationId;
+        void Loaded(object? _, CoreWebView2DOMContentLoadedEventArgs args)
+        {
+            if (args.NavigationId == navigation) ready.TrySetResult();
+        }
         void Finish(object? _, CoreWebView2NavigationCompletedEventArgs args)
         {
             if (args.NavigationId != navigation) return;
@@ -89,6 +97,7 @@ internal sealed class AudienceBrowser : IDisposable
             else ready.TrySetResult();
         }
         Core.NavigationStarting += Start;
+        Core.DOMContentLoaded += Loaded;
         Core.NavigationCompleted += Finish;
         try
         {
@@ -99,6 +108,7 @@ internal sealed class AudienceBrowser : IDisposable
         finally
         {
             Core.NavigationStarting -= Start;
+            Core.DOMContentLoaded -= Loaded;
             Core.NavigationCompleted -= Finish;
         }
     }
@@ -118,6 +128,7 @@ internal sealed class AudienceBrowser : IDisposable
     private async Task<PageReply> EvaluateAsync(string operation, string target, int previousCount, CancellationToken stop)
     {
         stop.ThrowIfCancellationRequested();
+        if (!IsSiteUrl(Core.Source)) return new("wait");
         var request = JsonSerializer.Serialize(new { operation, target, previousCount }, Json);
         var value = await Core.ExecuteScriptAsync("(" + script + ")(" + request + ")").WaitAsync(stop);
         return JsonSerializer.Deserialize<PageReply>(value, Json) ?? new("wait");
