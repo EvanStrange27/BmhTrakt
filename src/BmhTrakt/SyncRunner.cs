@@ -44,20 +44,33 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
             try
             {
                 var input = RecentReader.InputStamp;
-                var result = await ScanOnceAsync(trigger, input, stop);
-                if (manual)
+                IDisposable? temporary = null;
+                Preview result;
+                try
                 {
-                    var lines = result.ResumeLines?.ToList() ?? new();
-                    if (result.RetrySuggested && Live)
+                    if (manual) temporary = await Task.Run(() => reader.BeginManualScan(stop), stop);
+                    result = await ScanOnceAsync(trigger, input, stop);
+                    if (manual)
                     {
-                        lines.Add("本轮重试（重新读取两端进度）");
-                        var first = result;
-                        result = await ScanOnceAsync(trigger, input, stop);
-                        if (result.ResumeLines is not null) lines.AddRange(result.ResumeLines);
-                        result = result with { Message = $"首次：{first.Message} 重试：{result.Message}", ResumeLines = lines };
+                        var lines = result.ResumeLines?.ToList() ?? new();
+                        if (result.RetrySuggested && Live)
+                        {
+                            lines.Add("本轮重试（重新读取两端进度）");
+                            var first = result;
+                            result = await ScanOnceAsync(trigger, input, stop);
+                            if (result.ResumeLines is not null) lines.AddRange(result.ResumeLines);
+                            result = result with { Message = $"首次：{first.Message} 重试：{result.Message}", ResumeLines = lines };
+                        }
+                        result = result with { ResumeLines = lines };
                     }
-                    store.SetJson("last_manual_scan", new ManualScan(DateTimeOffset.Now, result.Message, lines));
                 }
+                catch (Exception e) when (!stop.IsCancellationRequested)
+                {
+                    var error = new ReadResult(false, e.Message, [], true);
+                    result = new(error, [], e.Message);
+                }
+                finally { if (temporary is not null) await Task.Run(temporary.Dispose); }
+                if (manual) store.SetJson("last_manual_scan", new ManualScan(DateTimeOffset.Now, result.Message, result.ResumeLines ?? []));
                 return result;
             }
             finally { gate.Release(); }
@@ -85,6 +98,9 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
             if (!trakt.IsAuthorized) note += " 登录 Trakt 后可读取云端续播。";
             var cloud = trakt.IsAuthorized ? await trakt.PlaybackAsync(stop) : new Dictionary<string, CloudPause>();
             var writes = store.GetJson<Dictionary<string, ResumeWrite>>("resume_writes") ?? new();
+            var cached = store.GetJson<WatchedEpisodes>("cloud_watched_episodes");
+            var watched = trakt.IsAuthorized ? await trakt.WatchedEpisodesAsync(cached, stop) : new WatchedEpisodes("", []);
+            if (trakt.IsAuthorized && live && Live) store.ApplyWatchedEpisodes(watched, watched != cached, writes);
             CatalogResult? latest = null;
             if (rounds.Count > 0 && trakt.ClientId is not null)
             {
@@ -105,7 +121,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                         latest = catalog;
                         foreach (var local in catalog.Items)
                         {
-                            if (!cloud.TryGetValue(local.Media.Key, out var pause)) continue;
+                            if (watched.Contains(local.Media) || !cloud.TryGetValue(local.Media.Key, out var pause)) continue;
                             var action = ResumeRules.Decide(pause, local.Progress, writes.GetValueOrDefault(local.Media.Key));
                             if (action != ResumeAction.Export || writes.GetValueOrDefault(local.Media.Key) is { Saved: null })
                                 delta.RemoveAll(c => !c.Inferred && c.Media.Key == local.Media.Key);
@@ -116,8 +132,10 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                             }
                         }
                     }
+                    delta.RemoveAll(c => watched.Contains(c.Media));
                     changes.AddRange(delta);
-                    var snapshot = hasSnapshot ? SyncRules.NextBaseline(prior, catalog.Items) : null;
+                    var snapshot = hasSnapshot ? SyncRules.NextBaseline(prior, catalog.Items)
+                        .Select(i => watched.Contains(i.Media) ? i with { Progress = 100 } : i).ToArray() : null;
                     if (live) store.SaveRound(snapshot, delta, round.At, rounds.Skip(i + 1).ToArray());
                     else if (snapshot is not null) store.SetJson(key, snapshot);
                     if (snapshot is not null)
@@ -128,7 +146,15 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                 }
             }
             else if (read.Success) note += " 填写 Trakt Client ID 后可预览判定。";
-            var resume = await ReconcilePlaybackAsync(cloud, latest, writes, trigger, live, input, now, lines, stop);
+            if (latest is not null)
+            {
+                foreach (var item in latest.Items.Where(i => watched.Contains(i.Media)))
+                    lines[item.Media.Key] = item.Media.Label + " · Trakt 已看完";
+                foreach (var episode in latest.Shows.Values.SelectMany(show => show.Episodes)
+                    .Where(e => watched.Contains(e) && cached?.Contains(e) != true))
+                    lines[episode.Key] = episode.Label + " · Trakt 已看完";
+            }
+            var resume = await ReconcilePlaybackAsync(cloud, watched, latest, writes, trigger, live, input, now, lines, stop);
             note += resume.Message;
             var pending = Mappings.Read().Length;
             if (pending > 0) note += $" {pending} 条待匹配 Trakt。";
@@ -160,7 +186,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
     }
 
     private async Task<(bool Retry, string Message)> ReconcilePlaybackAsync(
-        Dictionary<string, CloudPause> cloud, CatalogResult? latest, Dictionary<string, ResumeWrite> writes,
+        Dictionary<string, CloudPause> cloud, WatchedEpisodes watched, CatalogResult? latest, Dictionary<string, ResumeWrite> writes,
         ScanTrigger trigger, bool live, uint? input, DateTimeOffset now, Dictionary<string, string> lines, CancellationToken stop)
     {
         bool retry = false;
@@ -176,8 +202,15 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
         {
             var media = pause.Media;
             void Report(string line) => lines[media.Key] = line;
+            if (watched.Contains(media)) { Report(media.Label + " · Trakt 已看完"); continue; }
             var local = localItems?.GetValueOrDefault(media.Key);
-            var action = ResumeRules.Decide(pause, local?.Progress, writes.GetValueOrDefault(media.Key));
+            var receipt = writes.GetValueOrDefault(media.Key);
+            if (local is null && receipt?.Saved is not null && media.ShowId is int showId &&
+                localItems?.Values.FirstOrDefault(i => i.Media.ShowId == showId) is { } head &&
+                watched.Contains(head.Media) && (head.Media.Season < media.Season ||
+                    head.Media.Season == media.Season && head.Media.Episode < media.Episode))
+                receipt = null; // The library still offers an earlier, completed episode for this show.
+            var action = ResumeRules.Decide(pause, local?.Progress, receipt);
             var label = $"{media.Label} · 爆米花 {(local is null ? "未知" : $"{local.Progress:0.##}%")} / Trakt {pause.Progress:0.##}%";
             if (latest is null) { Report(label + " · 等待本机读取"); deferred++; continue; }
             if (live && Live && local is not null && writes.GetValueOrDefault(media.Key) is { Saved: null } &&
@@ -193,7 +226,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
             }
             if (action == ResumeAction.Equal)
             {
-                Report(label + " · 已同步");
+                Report(label + (local is null ? " · 此前已同步，本轮未读到该集或影片" : " · 已同步"));
                 continue;
             }
             if (action == ResumeAction.Export) { Report(label + " · 采用本机进度"); continue; }
@@ -253,6 +286,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
             if (!trakt.IsAuthorized) return new(SyncHealth.AuthorizationRequired, "等待 Trakt 授权。");
             var result = new DeliveryResult(SyncHealth.Unknown);
             Dictionary<string, CloudPause>? cloud = null;
+            WatchedEpisodes? watched = null;
             void Record(SyncJob job, string message)
             {
                 if (outcomes is not null)
@@ -267,6 +301,18 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                 {
                     if (job.Action == "pause")
                     {
+                        if (job.Media.Kind == Kind.Episode)
+                        {
+                            var cached = store.GetJson<WatchedEpisodes>("cloud_watched_episodes");
+                            watched ??= await trakt.WatchedEpisodesAsync(cached, stop);
+                            if (watched.Contains(job.Media))
+                            {
+                                var writes = store.GetJson<Dictionary<string, ResumeWrite>>("resume_writes") ?? new();
+                                store.ApplyWatchedEpisodes(watched, watched != cached, writes);
+                                Record(job, "Trakt 已看完");
+                                continue;
+                            }
+                        }
                         cloud ??= await trakt.PlaybackAsync(stop);
                         if (cloud.TryGetValue(job.Media.Key, out var pause) && pause.Progress >= job.Value - 0.005)
                         {

@@ -16,6 +16,7 @@ internal sealed record ReadResult(bool Success, string Message, IReadOnlyList<Re
 
 internal interface IRecentSource
 {
+    IDisposable? BeginManualScan(CancellationToken stop) => null;
     ReadResult Read(ScanTrigger trigger, CancellationToken stop, bool backgroundOnly = false);
     Task<VerifiedResume> WriteResumeAsync(CloudPause cloud, ScanTrigger trigger,
         Func<CancellationToken, Task<string[]>> aliases, Func<bool> live, Action opening,
@@ -27,6 +28,60 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
     private const string ProcessName = "BaoMiHua";
     private static readonly PropertyCondition Bars = new(AutomationElement.AutomationIdProperty, "progressBar");
     private static readonly PropertyCondition Grid = new(AutomationElement.AutomationIdProperty, "ImageGridView");
+
+    private sealed class TemporaryClient(Process process, uint? input) : IDisposable
+    {
+        public void Dispose()
+        {
+            try { CloseLaunched(process, ScanTrigger.Manual, input); }
+            finally { process.Dispose(); }
+        }
+    }
+
+    public IDisposable? BeginManualScan(CancellationToken stop)
+    {
+        if (!DesktopAvailable()) return null;
+        var client = InspectClient();
+        TemporaryClient? temporary = null;
+        try
+        {
+            if (client.Activity == ClientActivity.Closed)
+            {
+                var exe = FindExecutable() ?? throw new InvalidOperationException("找不到爆米花客户端。");
+                var input = LastInput();
+                var process = Process.Start(new ProcessStartInfo(exe)
+                    { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(exe)!, WindowStyle = ProcessWindowStyle.Hidden })
+                    ?? throw new InvalidOperationException("未能启动爆米花。");
+                temporary = new(process, input);
+            }
+            var elapsed = Stopwatch.StartNew();
+            while (true)
+            {
+                stop.ThrowIfCancellationRequested();
+                if (!DesktopAvailable()) throw new InvalidOperationException("桌面已锁定。");
+                client = InspectClient();
+                if (client.Activity == ClientActivity.Playing) return temporary;
+                if (client.Activity == ClientActivity.Library)
+                {
+                    try
+                    {
+                        var tabs = Navigation(AutomationElement.FromHandle(client.Library));
+                        if (SelectedTab(tabs) is not null && tabs.Any(tab => tab.Current.Name == "最近观看"))
+                            return temporary;
+                    }
+                    catch (Exception e) when (e is ElementNotAvailableException or InvalidOperationException or COMException) { }
+                }
+                if (elapsed.Elapsed >= TimeSpan.FromMinutes(2))
+                    throw new TimeoutException("已等待两分钟，爆米花仍未提供可读取的媒体库窗口。");
+                StopWait(stop, 250);
+            }
+        }
+        catch
+        {
+            temporary?.Dispose();
+            throw;
+        }
+    }
 
     public ReadResult Read(ScanTrigger trigger, CancellationToken stop, bool backgroundOnly = false)
     {
@@ -145,7 +200,9 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
                 selector.Select();
             }
             bool CanContinue() => WaitReason() is null && InspectClient().Activity == ClientActivity.Library;
-            for (int i = 0; i < 20 && CanContinue(); i++)
+            var loading = Stopwatch.StartNew();
+            var loadTimeout = trigger == ScanTrigger.Manual ? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(5);
+            while (CanContinue() && loading.Elapsed < loadTimeout)
             {
                 if (trigger == ScanTrigger.Manual && !selector.Current.IsSelected) selector.Select();
                 if (ReadPage(window, stop, () => WaitReason() is null, MayRestoreView) is { Success: true } result

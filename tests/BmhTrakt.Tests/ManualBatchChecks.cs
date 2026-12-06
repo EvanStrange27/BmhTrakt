@@ -95,6 +95,8 @@ internal static class ManualBatchChecks
             object body;
             switch (request.RequestUri!.AbsolutePath)
             {
+                case "/sync/last_activities": body = new { episodes = new { watched_at = "2026-01-01T00:00:00Z" } }; break;
+                case "/sync/history/episodes": body = Array.Empty<object>(); break;
                 case "/sync/playback/movies":
                     body = Progress.Select(p => new { type = "movie", progress = p.Value,
                         movie = new { title = $"Film {p.Key}", year = 2020, ids = new { trakt = p.Key, tmdb = 10 + p.Key } } });

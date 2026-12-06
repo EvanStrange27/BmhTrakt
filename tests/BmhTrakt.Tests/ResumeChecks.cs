@@ -15,7 +15,7 @@ internal static class ResumeChecks
             try
             {
                 var path = Path.Combine(directory, "state.sqlite");
-                var card = new RecentItem("Title", 2020, episode ? 1 : null, episode ? 1 : null, local ?? 0);
+                var card = new RecentItem("Title", 2020, episode ? 1 : null, episode ? 2 : null, local ?? 0);
                 var source = new Source(card, local.HasValue);
                 using var api = new Api(episode);
                 using var http = new HttpClient(api);
@@ -42,6 +42,27 @@ internal static class ResumeChecks
                         && api.Uploads == (local == 76 ? 1 : 0), $"sync {card.Display}, local={local}");
                     check(Math.Abs(api.Progress - (local == 76 ? 76 : 60)) < 0.005 && store.ReadDrafts().Count == 0,
                         "farther position wins without creating ratings");
+                    if (episode && local == 76)
+                    {
+                        var media = new Media(Kind.Episode, 11, "Title", 2020, 10, 1, 1);
+                        var queued = new Change(media, 90, false);
+                        store.SaveRound([new(media, 76)], [queued], DateTimeOffset.UtcNow);
+                        store.SetJson("resume_writes", new Dictionary<string, ResumeWrite> { [media.Key] = new(60, 60) });
+                        api.Watched = true;
+                        var finished = await runner.RunAsync(ScanTrigger.Manual, default);
+                        check(finished!.ResumeLines!.Any(line => line.Contains("Trakt 已看完")) &&
+                            source.Writes == 0 && api.Uploads == 1 && store.Queue().Count == 0 &&
+                            store.GetJson<List<ListedItem>>("baseline")!.Single().Progress == 100 &&
+                            !store.GetJson<Dictionary<string, ResumeWrite>>("resume_writes")!.ContainsKey(media.Key) &&
+                            store.ReadDrafts().Count == 0, "cloud history clears stale pauses, wins over cloud and local playback, and avoids ratings");
+                        store.SaveRound(null, [queued], DateTimeOffset.UtcNow);
+                        await runner.SendPendingAsync(default, acquire: true);
+                        check(store.Queue().Count == 0 && api.Uploads == 1, "standalone queue delivery rechecks cloud completion");
+                        store.SetAccount("account-one");
+                        store.SetAccount("account-two");
+                        check(store.Get("cloud_watched_episodes") is null, "cloud completion cache is isolated by account");
+                        store.SetAccount("account-one");
+                    }
                     store.Set("scan_enabled", "0");
                     store.Set(ScanSchedule.IntervalKey, "35");
                 }
@@ -51,6 +72,16 @@ internal static class ResumeChecks
                 check(source.Writes + api.Uploads == 1 && reopened.Queue().Count == 0 &&
                     reopened.Get("scan_enabled") == "0" && reopened.Get(ScanSchedule.IntervalKey) == "35",
                     "restart preserves timer settings and playback-exit sync is idempotent");
+                if (episode && local is null)
+                {
+                    source.ShowPreviousEpisode();
+                    api.PreviousWatched = true;
+                    var recovered = await afterRestart.RunAsync(ScanTrigger.Manual, default);
+                    check(source.Writes == 2 && recovered?.ResumeLines?.Any(l => l.Contains("已保存")) == true &&
+                        api.Uploads == 0, "a completed earlier library episode invalidates a missing next episode's old receipt");
+                    await afterRestart.RunAsync(ScanTrigger.Manual, default);
+                    check(source.Writes == 2, "the verified next episode is not opened again");
+                }
             }
             finally { Directory.Delete(directory, true); }
         }
@@ -59,6 +90,7 @@ internal static class ResumeChecks
     private sealed class Source(RecentItem card, bool hasCard) : IRecentSource
     {
         private RecentItem? recent = hasCard ? card : null;
+        public void ShowPreviousEpisode() => recent = card with { Episode = 1, Progress = 22 };
         public int Writes { get; private set; }
         public ReadResult Read(ScanTrigger trigger, CancellationToken stop, bool backgroundOnly = false) =>
             new(true, "OK", recent is null ? [] : [recent]);
@@ -74,15 +106,20 @@ internal static class ResumeChecks
 
     private sealed class Api(bool episode) : HttpMessageHandler
     {
+        public bool PreviousWatched;
+        public bool Watched;
         public double Progress { get; private set; } = 60;
         public int Uploads { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken stop)
         {
             var title = new { title = "Title", year = 2020, ids = new { trakt = 10, tmdb = 20 } };
-            var ep = new { number = 1, season = 1, ids = new { trakt = 11, tmdb = 22 }, first_aired = "2020-01-01T00:00:00Z" };
+            var ep = new { number = 2, season = 1, ids = new { trakt = 11, tmdb = 22 }, first_aired = "2020-01-01T00:00:00Z" };
+            var previous = new { number = 1, season = 1, ids = new { trakt = 9, tmdb = 21 }, first_aired = "2020-01-01T00:00:00Z" };
             object body;
             switch (request.RequestUri!.AbsolutePath)
             {
+                case "/sync/last_activities": body = new { episodes = new { watched_at = (Watched || PreviousWatched) ? "2026-02-01T00:00:00Z" : "2026-01-01T00:00:00Z" } }; break;
+                case "/sync/history/episodes": body = Watched ? new[] { new { episode = ep } } : PreviousWatched ? new[] { new { episode = previous } } : Array.Empty<object>(); break;
                 case "/sync/playback/movies":
                     body = episode ? Array.Empty<object>() : new[] { new { type = "movie", movie = title, progress = Progress } };
                     break;
@@ -90,7 +127,7 @@ internal static class ResumeChecks
                     body = episode ? new[] { new { type = "episode", episode = ep, show = title, progress = Progress } } : Array.Empty<object>();
                     break;
                 case "/shows/10": body = new { status = "ended miniseries" }; break;
-                case "/shows/10/seasons": body = new[] { new { number = 1, episodes = new[] { ep } } }; break;
+                case "/shows/10/seasons": body = new[] { new { number = 1, episodes = new[] { previous, ep } } }; break;
                 case "/scrobble/pause":
                     using (var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(stop)))
                         Progress = payload.RootElement.GetProperty("progress").GetDouble();

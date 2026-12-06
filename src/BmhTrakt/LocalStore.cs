@@ -112,11 +112,11 @@ internal sealed class LocalStore : IDisposable
                     INSERT OR REPLACE INTO account_archive SELECT $old,'drafts',key,payload FROM drafts;
                     INSERT OR REPLACE INTO account_archive SELECT $old,'finishes',key,NULL FROM finishes;
                     INSERT OR REPLACE INTO account_archive SELECT $old,'settings',key,value FROM settings
-                        WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan');
+                        WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan','cloud_watched_episodes');
                     DELETE FROM outbox;
                     DELETE FROM drafts;
                     DELETE FROM finishes;
-                    DELETE FROM settings WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan');
+                    DELETE FROM settings WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan','cloud_watched_episodes');
                     INSERT INTO outbox SELECT key,payload FROM account_archive WHERE account=$new AND source='outbox';
                     INSERT INTO drafts SELECT key,payload FROM account_archive WHERE account=$new AND source='drafts';
                     INSERT INTO finishes SELECT key FROM account_archive WHERE account=$new AND source='finishes';
@@ -161,6 +161,29 @@ internal sealed class LocalStore : IDisposable
             tx.Commit();
         }
         if (addedDrafts) RatingsChanged?.Invoke();
+    }
+
+    public void ApplyWatchedEpisodes(WatchedEpisodes watched, bool historyChanged, Dictionary<string, ResumeWrite> writes)
+    {
+        lock (gate)
+        {
+            var queued = Queue();
+            var baseline = GetJson<List<ListedItem>>("baseline");
+            using var tx = db.BeginTransaction();
+            if (historyChanged) SetSetting("cloud_watched_episodes", JsonSerializer.Serialize(watched), tx);
+            bool removed = false;
+            foreach (var key in writes.Keys.ToArray())
+                if (key.StartsWith("Episode:", StringComparison.Ordinal) && int.TryParse(key.AsSpan(8), out var id) && watched.Ids.Contains(id))
+                    removed |= writes.Remove(key);
+            if (removed) SetSetting("resume_writes", JsonSerializer.Serialize(writes), tx);
+            foreach (var job in queued)
+                if (job.Action == "pause" && watched.Contains(job.Media))
+                    Write("DELETE FROM outbox WHERE key=$key", tx, ("$key", job.Key));
+            if (baseline?.Any(i => watched.Contains(i.Media) && i.Progress != 100) == true)
+                SetSetting("baseline", JsonSerializer.Serialize(baseline.Select(i => watched.Contains(i.Media)
+                    ? i with { Progress = 100 } : i)), tx);
+            tx.Commit();
+        }
     }
 
     // A previously interrupted seek can have saved a different position. Resolve it from

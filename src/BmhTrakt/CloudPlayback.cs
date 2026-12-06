@@ -10,6 +10,10 @@ using System.Threading.Tasks;
 namespace BmhTrakt;
 
 internal sealed record CloudPause(Media Media, int? Tmdb, double Progress);
+internal sealed record WatchedEpisodes(string Revision, HashSet<int> Ids)
+{
+    public bool Contains(Media media) => media.Kind == Kind.Episode && Ids.Contains(media.Id);
+}
 internal sealed record ResumeWrite(double Target, double? Saved = null);
 internal enum ResumeAction { Equal, Import, Export, MissingId }
 
@@ -45,6 +49,40 @@ internal static class ResumeRules
 
 internal sealed partial class TraktClient
 {
+    public async Task<WatchedEpisodes> WatchedEpisodesAsync(WatchedEpisodes? cached, CancellationToken stop)
+    {
+        var activity = await AuthedAsync("sync/last_activities", HttpMethod.Get, null, stop);
+        var stamp = activity.Prop("episodes").Prop("watched_at");
+        var revision = stamp.ValueKind switch
+        {
+            JsonValueKind.String => stamp.GetString()!,
+            JsonValueKind.Null => "",
+            _ => throw new InvalidDataException("Trakt 未提供单集观看历史的更新时间。")
+        };
+        if (cached?.Revision == revision) return cached;
+        var ids = new HashSet<int>();
+        const int limit = 250;
+        for (int page = 1; ; page++)
+        {
+            int? last = null;
+            var rows = await AuthedAsync($"sync/history/episodes?page={page}&limit={limit}", HttpMethod.Get, null, stop,
+                response =>
+                {
+                    if (response.Headers.TryGetValues("X-Pagination-Page-Count", out var values) &&
+                        int.TryParse(values.FirstOrDefault(), out int count)) last = count;
+                });
+            if (rows.ValueKind != JsonValueKind.Array) throw new InvalidDataException("Trakt 单集观看历史格式异常。");
+            foreach (var row in rows.EnumerateArray())
+            {
+                if (row.Prop("episode").Prop("ids").Number("trakt") is not int id)
+                    throw new InvalidDataException("Trakt 单集观看记录缺少标识。");
+                ids.Add(id);
+            }
+            if (last.HasValue ? page >= last : rows.GetArrayLength() < limit) break;
+        }
+        return new(revision, ids);
+    }
+
     public async Task<Dictionary<string, CloudPause>> PlaybackAsync(CancellationToken stop)
     {
         var pauses = new Dictionary<string, CloudPause>();

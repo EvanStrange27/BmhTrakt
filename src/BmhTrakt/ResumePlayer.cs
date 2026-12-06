@@ -45,14 +45,22 @@ internal sealed partial class RecentReader
             if (trigger != ScanTrigger.Manual && AutoBlackWait(AutoBlackScreen.Read()) is { } reason)
                 throw new InvalidOperationException(reason);
         }
-        void LibraryOnly()
+        async Task LibraryOnlyAsync()
         {
-            Guard();
-            if (InspectClient().Activity is not (ClientActivity.Library or ClientActivity.Closed))
-                throw new InvalidOperationException("已有播放或爆米花窗口状态不确定。");
+            var wait = Stopwatch.StartNew();
+            while (true)
+            {
+                Guard();
+                var activity = InspectClient().Activity;
+                if (activity is ClientActivity.Library or ClientActivity.Closed) return;
+                if (activity == ClientActivity.Playing) throw new PlaybackInterrupted("检测到已有播放，请在播放结束后同步。");
+                if (trigger != ScanTrigger.Manual || wait.Elapsed >= TimeSpan.FromMinutes(2))
+                    throw new InvalidOperationException("爆米花媒体库窗口尚未就绪。");
+                await Task.Delay(250, stop);
+            }
         }
 
-        LibraryOnly();
+        await LibraryOnlyAsync();
         var cli = FindCli();
         var initial = InspectClient();
         Process? launched = null;
@@ -79,12 +87,25 @@ internal sealed partial class RecentReader
             if (initial.Activity == ClientActivity.Closed)
             {
                 var exe = FindExecutable() ?? throw new FileNotFoundException("找不到爆米花客户端。");
-                LibraryOnly();
+                await LibraryOnlyAsync();
                 launched = Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(exe)!, WindowStyle = ProcessWindowStyle.Hidden });
                 for (int i = 0; i < 60 && InspectClient().Activity != ClientActivity.Library; i++)
                 {
                     Guard();
                     await Task.Delay(200, stop);
+                }
+            }
+            if (trigger == ScanTrigger.Manual)
+            {
+                var wait = Stopwatch.StartNew();
+                while (true)
+                {
+                    Guard();
+                    var status = (await CliAsync(cli, stop, "doctor")).Text("status");
+                    if (status == "ready") break;
+                    if (status is not ("service_unavailable" or "not_running") || wait.Elapsed >= TimeSpan.FromMinutes(2))
+                        throw new InvalidOperationException("爆米花媒体库服务尚未就绪：" + status);
+                    await Task.Delay(350, stop);
                 }
             }
             string type = media.Kind == Kind.Movie ? "2" : "3";
@@ -94,7 +115,7 @@ internal sealed partial class RecentReader
                 var matches = new List<string>();
                 for (int page = 1; ; page++)
                 {
-                    LibraryOnly();
+                    await LibraryOnlyAsync();
                     var data = await CliAsync(cli, stop, "search", "--keyword", query, "--types", type, "--page",
                         page.ToString(CultureInfo.InvariantCulture));
                     matches.AddRange(data.Prop("items").Items().Where(i => i.Number("source") == 0 &&
@@ -113,7 +134,7 @@ internal sealed partial class RecentReader
             var args = new List<string> { "play", "--media-type", type, "--tmdb-id", tmdb };
             if (media.Kind == Kind.Episode)
             {
-                LibraryOnly();
+                await LibraryOnlyAsync();
                 var show = await CliAsync(cli, stop, "episodes", "--tmdb-id", tmdb);
                 seasonRequired = show.Prop("seasons").Items().Count(s => s.Prop("episodes").Items()
                     .Any(ep => ep.Number("index") == media.Episode && ep.Prop("has_source").ValueKind == JsonValueKind.True)) > 1;
@@ -124,7 +145,7 @@ internal sealed partial class RecentReader
                 args.AddRange(["--season", media.Season!.Value.ToString(CultureInfo.InvariantCulture),
                     "--episode", media.Episode!.Value.ToString(CultureInfo.InvariantCulture)]);
             }
-            LibraryOnly();
+            await LibraryOnlyAsync();
             var library = InspectClient().Library;
             if (library == IntPtr.Zero) throw new InvalidOperationException("爆米花媒体库尚未就绪。");
             GetWindowThreadProcessId(library, out uint pid);
@@ -216,14 +237,14 @@ internal sealed partial class RecentReader
             PlayerOnly();
             ClosePlayer(player);
             for (int i = 0; i < 50 && InspectClient().Player == player; i++) { Guard(); await Task.Delay(100, stop); }
-            LibraryOnly();
+            await LibraryOnlyAsync();
             owned = false;
             requested = false;
             string verification = "未找到对应条目";
             for (int i = 0; i < 3; i++)
             {
                 await Task.Delay(500, stop);
-                LibraryOnly();
+                await LibraryOnlyAsync();
                 var recent = Read(trigger == ScanTrigger.Manual ? trigger : ScanTrigger.Scheduled, stop);
                 Guard();
                 var cards = recent.Items.Where(Matches).ToArray();
