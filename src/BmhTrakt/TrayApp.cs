@@ -72,7 +72,7 @@ internal sealed partial class TrayApp : Application
         runner = new(store, reader, trakt);
         runner.DraftsChanged += NotifyPending;
         icon = new(Path.Combine(AppContext.BaseDirectory, "Sync.ico"), Forms.SystemInformation.SmallIconSize);
-        tray = new() { Icon = icon, Text = "爆米花 → Trakt" };
+        tray = new() { Icon = icon, Text = "爆米花 ↔ Trakt" };
         scanMinutes = ScanSchedule.TryMinutes(store.Get(ScanSchedule.IntervalKey), out int saved) ? saved : ScanSchedule.DefaultMinutes;
         timer = new DispatcherTimer();
         timer.Tick += async (_, _) =>
@@ -105,7 +105,7 @@ internal sealed partial class TrayApp : Application
             else Dispatcher.BeginInvoke(() => ShowPanel(false));
         };
         var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("立即同步", null, async (_, _) => { ShowPanel(true); await ScanAsync(true); });
+        menu.Items.Add("立即同步", null, async (_, _) => await SyncFromTrayAsync());
         menu.Items.Add("待匹配条目", null, (_, _) => ShowMatches());
         menu.Items.Add("待评分", null, (_, _) => ShowInbox());
         menu.Items.Add("检查连接与登录", null, (_, _) => ShowPanel(false));
@@ -119,12 +119,12 @@ internal sealed partial class TrayApp : Application
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("退出", null, async (_, _) => await QuitAsync());
         tray.ContextMenuStrip = menu;
-        tray.DoubleClick += (_, _) => ShowInbox();
+        tray.DoubleClick += async (_, _) => await SyncFromTrayAsync();
         tray.Visible = true;
         ResetScanTimer();
         store.RatingsChanged += WakeImdbChecks;
         imdbWorker = RunImdbChecksAsync(exit.Token);
-        playback = new PlaybackMonitor(Dispatcher, OnPlaybackObservation, () => schedule.HasPlaybackRequest);
+        playback = new PlaybackMonitor(Dispatcher, OnPlaybackObservation, () => schedule.HasPlaybackRequest, () => runner.PlaybackRevision);
         if (args.Data is AppNotificationActivatedEventArgs opening) DispatchNotification(opening);
         else if (e.Args.Contains("--settings", StringComparer.Ordinal)) ShowPanel(false);
     }
@@ -134,9 +134,16 @@ internal sealed partial class TrayApp : Application
     private async Task ScanAsync(bool manual) =>
         await ScanAsync(manual ? ScanTrigger.Manual : ScanTrigger.Scheduled);
 
+    private async Task SyncFromTrayAsync()
+    {
+        var result = await ScanAsync(ScanTrigger.Manual);
+        if (!stopping) tray.ShowBalloonTip(4000, AppName, result is null ? "同步正在进行中。" : lastScanMessage!, Forms.ToolTipIcon.Info);
+    }
+
     private void ResetScanTimer()
     {
         timer.Stop();
+        if (store.Get("scan_enabled") == "0") return;
         var now = Environment.TickCount64;
         schedule.ResetInterval(scanMinutes, now);
         timer.Interval = schedule.UntilScheduled(now);
@@ -145,7 +152,7 @@ internal sealed partial class TrayApp : Application
 
     private async void OnPlaybackObservation(ClientActivity activity)
     {
-        if (stopping) return;
+        if (stopping || runner.WritingPlayback) return;
         var now = Environment.TickCount64;
         schedule.Observe(activity, now);
         if (runner.IsBusy || schedule.ReadyPlayback(activity, now) is not int revision) return;

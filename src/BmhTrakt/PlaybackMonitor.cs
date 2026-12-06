@@ -13,6 +13,7 @@ internal sealed class PlaybackMonitor : IDisposable
     private readonly DispatcherTimer timer;
     private readonly Action<ClientActivity> observed;
     private readonly Func<bool> pending;
+    private readonly Func<int> playbackRevision;
     private readonly WinEvent callback;
     private readonly IntPtr windowsHook, nameHook;
     private bool sampleRequested = true;
@@ -20,9 +21,10 @@ internal sealed class PlaybackMonitor : IDisposable
     private long sampledAt;
     private IntPtr knownPlayer;
 
-    public PlaybackMonitor(Dispatcher dispatcher, Action<ClientActivity> observed, Func<bool> pending)
+    public PlaybackMonitor(Dispatcher dispatcher, Action<ClientActivity> observed, Func<bool> pending, Func<int> playbackRevision)
     {
         this.observed = observed;
+        this.playbackRevision = playbackRevision;
         this.pending = pending;
         callback = OnWindowChanged;
         windowsHook = SetWinEventHook(ObjectCreate, ObjectHide, IntPtr.Zero, callback, 0, 0, SkipOwnProcess);
@@ -49,10 +51,11 @@ internal sealed class PlaybackMonitor : IDisposable
         sampleRequested = false;
         sampledAt = now;
         var prior = knownPlayer;
+        var revision = playbackRevision();
         try
         {
             var snapshot = await Task.Run(() => RecentReader.InspectClient(prior));
-            if (disposed) return;
+            if (disposed || revision != playbackRevision()) return;
             knownPlayer = snapshot.Player;
             observed(snapshot.Activity);
         }

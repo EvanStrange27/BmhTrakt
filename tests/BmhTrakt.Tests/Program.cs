@@ -48,6 +48,33 @@ Check(RatingSite.Douban.Subject("https://movie.douban.com/subject/123/?from=sear
 Check(!Compare(movie, 84.99).Single().Watched && Compare(movie, 85).Single().Watched, "85 boundary");
 Check(!Compare(five, 69.99).Single().Watched && Compare(five, 70).Single().Watched, "70 boundary");
 
+Check(RecentReader.ReadCliData("{\"success\":true,\"data\":{}}\r\n{\"success\":true,\"data\":{\"count\":2}}\n", 0)
+    .Number("count") == 2, "CLI auto-start prelude does not hide the command result");
+foreach (var sample in new[] { movie, four })
+{
+    var cloud = new CloudPause(sample, 11, 62.5);
+    Check(ResumeRules.Decide(cloud, 14, null) == ResumeAction.Import &&
+        ResumeRules.Decide(cloud, null, null) == ResumeAction.Import, "cloud leads or local has never played " + sample.Kind);
+    Check(ResumeRules.Decide(cloud, 75, null) == ResumeAction.Export &&
+        ResumeRules.Decide(cloud, 62.501, null) == ResumeAction.Equal, "local leads or Trakt rounded " + sample.Kind);
+    var receipt = new ResumeWrite(62.5, 62.48);
+    Check(ResumeRules.Decide(cloud, 62.48, receipt) == ResumeAction.Equal &&
+        ResumeRules.Decide(cloud, null, receipt) == ResumeAction.Equal, "verified import does not reopen a hidden card " + sample.Kind);
+    Check(ResumeRules.Decide(cloud with { Progress = 70 }, 62.48, receipt) == ResumeAction.Import,
+        "new cloud progress after import " + sample.Kind);
+}
+var imports = new Dictionary<string, ResumeWrite> { [five.Key] = new(90, 89.98) };
+Check(ResumeRules.Compare([new(three, 12)], [new(five, 89.98)], catalogs, now, imports).Count == 0,
+    "importing a finale creates no watch, skipped episodes or ratings");
+imports[five.Key] = new(90);
+Check(ResumeRules.Compare([new(three, 12)], [new(five, 2)], catalogs, now, imports).Count == 0,
+    "interrupted import does not finish preceding episodes");
+Check(ResumeRules.Decide(new(five, 123, 90), 90, imports[five.Key]) == ResumeAction.Import,
+    "a failed seek remains pending even if the displayed percentage matches");
+imports[five.Key] = new(90, 89.98);
+Check(ResumeRules.Compare([new(five, 89.98)], [new(five, 95)], catalogs, now, imports).Single().Watched,
+    "genuine progress beyond a verified import still counts");
+
 var jump = SyncRules.Compare([new(three, 42)], [new(six, 18), new(three, 42)], catalogs, now);
 Check(jump.Where(item => item.Watched).Select(item => item.Media.Id).Order().SequenceEqual([3, 4, 5]), "cross-season jump includes prior endpoint");
 Check(jump.Single(item => item.Media.Id == 6) is { Watched: false, Progress: 18 }, "new endpoint uses its progress");
@@ -170,6 +197,9 @@ try
     using var mock = new MockTrakt();
     using var http = new HttpClient(mock);
     var client = new TraktClient(resumed, http);
+    var playback = await client.PlaybackAsync(default);
+    Check(playback.Count == 2 && playback["Episode:4"] is { Tmdb: 124834, Media.Season: 1, Media.Episode: 4 }
+        && playback["Movie:11"].Tmdb == 55, "movie TMDB and show TMDB identify pauses, independent of episode TMDB");
     foreach (var job in resumed.Queue())
     {
         await client.DeliverAsync(job, CancellationToken.None);
@@ -269,6 +299,7 @@ finally
     foreach (var suffix in new[] { "", "-wal", "-shm" })
         if (File.Exists(database + suffix)) File.Delete(database + suffix);
 }
+await ResumeChecks.RunAsync(Check);
 ImdbVerificationChecks.Run(Check);
 await McpRatingChecks.RunAsync(Check);
 await ImdbEdgeLoginChecks.RunAsync(Check);
@@ -317,6 +348,8 @@ internal sealed class MockTrakt : HttpMessageHandler
             "/sync/history" => "{\"added\":{\"episodes\":1}}",
             "/sync/ratings" => "{\"added\":{\"episodes\":1,\"seasons\":1}}",
             "/scrobble/pause" => "{\"action\":\"pause\"}",
+            "/sync/playback/movies" => """[{"type":"movie","movie":{"title":"Film","ids":{"trakt":11,"tmdb":55}},"progress":42}]""",
+            "/sync/playback/episodes" => """[{"type":"episode","show":{"title":"Show","ids":{"trakt":100,"tmdb":124834}},"episode":{"season":1,"number":4,"ids":{"trakt":4,"tmdb":999}},"progress":55}]""",
             "/users/settings" => "{\"user\":{\"ids\":{\"slug\":\"one\"}}}",
             _ => throw new InvalidOperationException(path)
         };

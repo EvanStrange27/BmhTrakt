@@ -131,15 +131,16 @@ internal sealed partial class TraktClient(LocalStore store, HttpClient http)
         return refreshed;
     }
 
-    private async Task<JsonElement> AuthedAsync(string path, HttpMethod method, object? payload, CancellationToken stop)
+    private async Task<JsonElement> AuthedAsync(string path, HttpMethod method, object? payload, CancellationToken stop,
+        Action<HttpResponseMessage>? headers = null)
     {
         var token = Token ?? throw new InvalidOperationException("请先连接 Trakt。");
         if (token.Expires < DateTimeOffset.UtcNow.AddMinutes(1)) token = await RefreshAsync(token, stop);
-        try { return await RequestAsync(path, method, payload, token.Access, stop); }
+        try { return await RequestAsync(path, method, payload, token.Access, stop, headers); }
         catch (HttpRequestException e) when (e.StatusCode == HttpStatusCode.Unauthorized)
         {
             token = await RefreshAsync(token, stop);
-            return await RequestAsync(path, method, payload, token.Access, stop);
+            return await RequestAsync(path, method, payload, token.Access, stop, headers);
         }
     }
 
@@ -155,7 +156,7 @@ internal sealed partial class TraktClient(LocalStore store, HttpClient http)
         ?? json.Prop("user").Text("username") ?? throw new InvalidDataException("Trakt 未返回已登录的用户。");
 
     private async Task<JsonElement> RequestAsync(string path, HttpMethod method, object? payload, string? token,
-        CancellationToken stop)
+        CancellationToken stop, Action<HttpResponseMessage>? headers = null)
     {
         var id = ClientId ?? throw new InvalidOperationException("请先填写 Trakt Client ID。");
         using var request = new HttpRequestMessage(method, new Uri(Api, path));
@@ -166,6 +167,7 @@ internal sealed partial class TraktClient(LocalStore store, HttpClient http)
         if (payload is not null) request.Content = JsonContent.Create(payload);
         using var response = await http.SendAsync(request, stop);
         response.EnsureSuccessStatusCode();
+        headers?.Invoke(response);
         return await ReadJsonAsync(response, stop);
     }
 

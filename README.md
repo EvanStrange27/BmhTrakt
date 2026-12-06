@@ -9,7 +9,7 @@ BmhTrakt reads **Recent Watching** (最近观看) in the NetEase BaoMiHua Window
 1. Run the Windows x64 installer linked above. Setup checks for the .NET 8 Desktop Runtime. The app targets Windows 10 build 19041 or later, including Windows 11. If you have a development copy running, exit it from the tray first.
 2. Find the purple double arrows in the notification area. Right-click and choose **检查连接与登录** (connections and sign-in). Register your own Trakt application, enter `http://127.0.0.1:17381/` as its redirect URI, paste its **Client ID** into BmhTrakt and select **登录 Trakt**. [Register a Trakt application](https://developer.trakt.tv/docs/create-an-app)
 3. To post to IMDb and Douban, install their local MCP servers and sign in from the same panel.
-4. Open **最近观看** in BaoMiHua and choose **立即同步** (sync now) in the tray. Preview is on by default. Review the readings and resolve ambiguous titles under **待匹配条目** by supplying the correct Trakt title link. Enable **启用实际 Trakt 同步和评分通知** when ready. The first successful live scan establishes a baseline. Subsequent changes enter the sync queue.
+4. Open **最近观看** in BaoMiHua and choose **立即同步** (sync now) in the tray. Preview is on by default. Review the readings and resolve ambiguous titles under **待匹配条目** by supplying the correct Trakt title link. Enable **启用实际双向同步和评分通知** when ready. The first successful live scan establishes a baseline. Subsequent changes enter the sync queue.
 
 To start the app when you sign in to Windows, enable **开机启动** in the tray. To update, choose **检查更新**. The installed app checks this repository's stable GitHub Releases and asks before downloading and restarting. The download link above always points to the latest installer.
 
@@ -35,6 +35,10 @@ Restart BmhTrakt, then open **检查连接与登录**. Choose **登录 IMDb**, s
 | Movie or ordinary episode | At least 85% |
 | Season finale, series finale or latest aired episode of an ongoing series | At least 70% |
 | A later episode of the same show has started | Moving from episode 3 to 4 marks episode 3 watched. Moving directly from 3 to 6 marks episodes 3, 4 and 5 watched. This follows Trakt's regular episode order across seasons. The new episode keeps its resume progress until it reaches its own threshold or you advance again. |
+
+Double-click the tray icon or select **立即同步** to sync immediately and see the result in the tray. Turning off **启用定时同步** in settings preserves the interval and keeps manual and playback-exit sync available.
+
+With Trakt connected, preview shows each movie or episode's local and cloud resume positions. Live sync keeps the farther position. Import uses the movie or show's TMDB ID and exact episode in BaoMiHua's own library, including Baidu Netdisk sources with no local recent entry. Install the BaoMiHua player skill or put `bmh-cli.exe` on PATH. BmhTrakt opens the matching stream, pauses and seeks through Windows media controls, then verifies its saved position in Recent Watching. Background imports wait for AutoBlack to cover all displays. Unavailable sources and unconfirmed writes appear in the scan details for retry.
 
 The app checks Recent Watching every **60 minutes** by default. Change **自动检查间隔（分钟）** in the connections panel to any positive whole number of minutes. Saving the setting starts a new interval immediately. Scheduled checks try the background first and open or switch BaoMiHua only when the desktop is unlocked and AutoBlack covers **all** monitors. Progress displayed from another device follows the same rules.
 

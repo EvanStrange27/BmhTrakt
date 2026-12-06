@@ -6,6 +6,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Automation;
 using Microsoft.Win32;
 
@@ -13,7 +14,15 @@ namespace BmhTrakt;
 
 internal sealed record ReadResult(bool Success, string Message, IReadOnlyList<RecentItem> Items, bool ActionableFailure = false);
 
-internal sealed partial class RecentReader(Func<string?> configuredExe)
+internal interface IRecentSource
+{
+    ReadResult Read(ScanTrigger trigger, CancellationToken stop, bool backgroundOnly = false);
+    Task<VerifiedResume> WriteResumeAsync(CloudPause cloud, ScanTrigger trigger,
+        Func<CancellationToken, Task<string[]>> aliases, Func<bool> live, Action opening,
+        uint? input, CancellationToken stop);
+}
+
+internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecentSource
 {
     private const string ProcessName = "BaoMiHua";
     private static readonly PropertyCondition Bars = new(AutomationElement.AutomationIdProperty, "progressBar");

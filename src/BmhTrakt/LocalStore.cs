@@ -112,11 +112,11 @@ internal sealed class LocalStore : IDisposable
                     INSERT OR REPLACE INTO account_archive SELECT $old,'drafts',key,payload FROM drafts;
                     INSERT OR REPLACE INTO account_archive SELECT $old,'finishes',key,NULL FROM finishes;
                     INSERT OR REPLACE INTO account_archive SELECT $old,'settings',key,value FROM settings
-                        WHERE key IN ('baseline','preview_baseline','unprocessed');
+                        WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes');
                     DELETE FROM outbox;
                     DELETE FROM drafts;
                     DELETE FROM finishes;
-                    DELETE FROM settings WHERE key IN ('baseline','preview_baseline','unprocessed');
+                    DELETE FROM settings WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes');
                     INSERT INTO outbox SELECT key,payload FROM account_archive WHERE account=$new AND source='outbox';
                     INSERT INTO drafts SELECT key,payload FROM account_archive WHERE account=$new AND source='drafts';
                     INSERT INTO finishes SELECT key FROM account_archive WHERE account=$new AND source='finishes';
@@ -161,6 +161,29 @@ internal sealed class LocalStore : IDisposable
             tx.Commit();
         }
         if (addedDrafts) RatingsChanged?.Invoke();
+    }
+
+    public void SaveImport(Dictionary<string, ResumeWrite> writes, IReadOnlyList<ListedItem> baseline, RecentItem card, Media media)
+    {
+        lock (gate)
+        {
+            using var tx = db.BeginTransaction();
+            // The CLI verified the library TMDB ID. Keep the localized caption resolvable on later forward scans.
+            var titleId = media.Kind == Kind.Movie ? media.Id : media.ShowId;
+            if (titleId.HasValue)
+            {
+                var title = new Media(media.Kind, titleId.Value, card.Title, media.Year,
+                    Imdb: media.Kind == Kind.Movie ? media.Imdb : null);
+                Write("INSERT OR IGNORE INTO settings VALUES ($key,$p)", tx,
+                    ("$key", "title:" + card.TitleKey), ("$p", JsonSerializer.Serialize(title)));
+                if (card.Season is null && media.Season is int season)
+                    Write("INSERT OR IGNORE INTO settings VALUES ($key,$p)", tx,
+                        ("$key", "season:" + card.Key), ("$p", JsonSerializer.Serialize(season)));
+            }
+            SetSetting("resume_writes", JsonSerializer.Serialize(writes), tx);
+            SetSetting("baseline", JsonSerializer.Serialize(baseline), tx);
+            tx.Commit();
+        }
     }
 
     private void AddDraft(Draft draft, SqliteTransaction tx) => Write(
@@ -264,7 +287,11 @@ internal sealed class LocalStore : IDisposable
     }
 
     private void Enqueue(SyncJob job, SqliteTransaction tx) => Write(
-        "INSERT INTO outbox VALUES ($key,$p) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload",
+        """
+        INSERT INTO outbox VALUES ($key,$p) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload
+        WHERE json_extract(excluded.payload,'$.Action') != 'pause'
+           OR json_extract(excluded.payload,'$.Value') >= json_extract(outbox.payload,'$.Value')
+        """,
         tx, ("$key", job.Key), ("$p", JsonSerializer.Serialize(job)));
 
     public IReadOnlyList<SyncJob> Queue() { lock (gate) return Read<SyncJob>("SELECT payload FROM outbox ORDER BY rowid"); }

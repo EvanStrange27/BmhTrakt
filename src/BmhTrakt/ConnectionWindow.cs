@@ -49,7 +49,7 @@ internal sealed partial class TrayApp
         syncRow.Children.Add(ui.Button("立即同步", async (_, _) => await ScanAsync(true), primary: true));
         syncRow.Children.Add(ui.Button("检查三个服务", async (_, _) => await CheckServicesAsync()));
         controls.Children.Add(syncRow);
-        var liveToggle = new CheckBox { Content = "启用实际 Trakt 同步和评分通知", IsChecked = runner.Live,
+        var liveToggle = new CheckBox { Content = "启用实际双向同步和评分通知", IsChecked = runner.Live,
             Foreground = ui.Text, Margin = new Thickness(0, 6, 0, 5) };
         liveToggle.Checked += (_, _) => { runner.Live = true; WakeImdbChecks(); };
         liveToggle.Unchecked += (_, _) => runner.Live = false;
@@ -91,6 +91,13 @@ internal sealed partial class TrayApp
         }));
         body.Children.Add(ui.Card(controls));
         var settings = new StackPanel();
+        var scheduled = new CheckBox { Content = "启用定时同步", IsChecked = store.Get("scan_enabled") != "0", Foreground = ui.Text };
+        scheduled.Click += (_, _) =>
+        {
+            store.Set("scan_enabled", scheduled.IsChecked == true ? "1" : "0");
+            ResetScanTimer();
+        };
+        settings.Children.Add(scheduled);
         settings.Children.Add(ui.Label("自动检查间隔（分钟）", muted: true));
         var interval = ui.Input(scanMinutes.ToString(CultureInfo.InvariantCulture));
         AutomationProperties.SetName(interval, "自动检查间隔（分钟）");
@@ -107,7 +114,7 @@ internal sealed partial class TrayApp
             scanMinutes = value;
             interval.Text = value.ToString(CultureInfo.InvariantCulture);
             ResetScanTimer();
-            intervalStatus.Text = $"已保存，每 {value} 分钟自动检查。";
+            intervalStatus.Text = $"已保存检查间隔 {value} 分钟。";
         }));
         settings.Children.Add(intervalStatus);
         settings.Children.Add(ui.Label("爆米花客户端路径（可选）", muted: true));
@@ -195,12 +202,13 @@ internal sealed partial class TrayApp
         RefreshPendingMatches();
         if (previewText is null || runner.Last is not { } latest) return;
         var lines = new List<string>();
+        if (latest.ResumeLines is not null) lines.AddRange(latest.ResumeLines);
         if (latest.Changes.Count > 0)
         {
             lines.AddRange(latest.Changes.Select(change => $"{change.Media.Label} · " +
                 (change.Watched ? change.Inferred ? "已开始后续集，补记已看" : "已看" : $"续播 {change.Progress:0.#}%")));
         }
-        else if (latest.Read.Success)
+        else if (latest.Read.Success && lines.Count == 0)
         {
             lines.Add("本轮没有新的同步动作。读取样本");
             lines.AddRange(latest.Read.Items.Select(item => $"{item.Title}" +
