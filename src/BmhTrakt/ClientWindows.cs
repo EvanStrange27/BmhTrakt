@@ -106,10 +106,11 @@ internal sealed partial class RecentReader
     private static bool InputQuiet() => LastInput() is uint input &&
         (!IsClientSurface(GetForegroundWindow()) || unchecked((uint)Environment.TickCount - input) >= 2_000);
 
-    internal static string? ReadInterruption(bool validWindow, uint? initialInput, uint? currentInput,
+    internal static string? ReadInterruption(ScanTrigger trigger, bool validWindow, uint? initialInput, uint? currentInput,
         bool clientForeground, bool placementChanged)
     {
         if (!validWindow) return "爆米花窗口已关闭或切换，稍后读取。";
+        if (trigger == ScanTrigger.Manual) return null;
         if (initialInput is null || currentInput is null) return "暂时无法确认键鼠状态，稍后读取。";
         // WinUI can settle its window placement asynchronously after ShowWindow.
         if (currentInput == initialInput) return null;
@@ -117,11 +118,11 @@ internal sealed partial class RecentReader
         return placementChanged ? "爆米花窗口位置和键鼠状态已改变，稍后读取。" : null;
     }
 
-    private static string? ViewInterruption(IntPtr window, uint? input, WindowPlacement? expected = null)
+    private static string? ViewInterruption(ScanTrigger trigger, IntPtr window, uint? input, WindowPlacement? expected = null)
     {
         var current = LastInput();
         bool changed = current != input;
-        return ReadInterruption(window == IntPtr.Zero || IsWindow(window), input, current,
+        return ReadInterruption(trigger, window == IntPtr.Zero || IsWindow(window), input, current,
             changed && IsClientSurface(GetForegroundWindow()), changed && expected.HasValue && Placement(window) != expected);
     }
 
@@ -185,7 +186,7 @@ internal sealed partial class RecentReader
         return problem;
     }
 
-    private static string? CloseLaunched(Process process, uint? input)
+    private static string? CloseLaunched(Process process, ScanTrigger trigger, uint? input)
     {
         for (int i = 0; i <= 32 && !process.HasExited; i++)
         {
@@ -203,7 +204,7 @@ internal sealed partial class RecentReader
                     return false;
                 }, IntPtr.Zero);
             }
-            if (ViewInterruption(library, input) is not null) return null;
+            if (ViewInterruption(trigger, library, input) is not null) return null;
             if (library != IntPtr.Zero)
             {
                 PostMessage(library, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE

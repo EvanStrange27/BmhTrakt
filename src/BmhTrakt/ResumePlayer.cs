@@ -23,6 +23,14 @@ internal sealed partial class RecentReader
     // including under AutoBlack where a simulated click would land on the cover window.
     internal static uint? InputStamp => LastInput();
 
+    internal static string? WriteInputInterruption(ScanTrigger trigger, uint? initial, uint? current, uint now)
+    {
+        if (trigger == ScanTrigger.Manual) return null;
+        if (initial is null || current is null) return "无法确认键鼠状态。";
+        if (current != initial) return "检测到新的键鼠操作。";
+        return unchecked(now - initial.Value) < 2000 ? "正在操作电脑。" : null;
+    }
+
     public async Task<VerifiedResume> WriteResumeAsync(CloudPause cloud, ScanTrigger trigger,
         Func<CancellationToken, Task<string[]>> aliases, Func<bool> live, Action opening, uint? input, CancellationToken stop)
     {
@@ -31,18 +39,9 @@ internal sealed partial class RecentReader
         {
             stop.ThrowIfCancellationRequested();
             if (!live()) throw new InvalidOperationException("已切换到预览模式。");
-            if (!DesktopAvailable() || input is null)
-                throw new PlaybackInterrupted("桌面已锁定或无法确认键鼠状态。");
-            var current = LastInput();
-            if (current != input)
-            {
-                if (trigger != ScanTrigger.Manual || current is null || IsClientSurface(GetForegroundWindow()))
-                    throw new PlaybackInterrupted("检测到新的键鼠操作。");
-                // Input in another application between items does not take over BaoMiHua.
-                input = current;
-            }
-            if (trigger != ScanTrigger.Manual && unchecked((uint)Environment.TickCount - input.Value) < 2000)
-                throw new InvalidOperationException("正在操作电脑。");
+            if (!DesktopAvailable()) throw new PlaybackInterrupted("桌面已锁定。");
+            if (WriteInputInterruption(trigger, input, LastInput(), (uint)Environment.TickCount) is { } interruption)
+                throw new PlaybackInterrupted(interruption);
             if (trigger != ScanTrigger.Manual && AutoBlackWait(AutoBlackScreen.Read()) is { } reason)
                 throw new InvalidOperationException(reason);
         }
@@ -61,6 +60,18 @@ internal sealed partial class RecentReader
         int? libraryProcess = null;
         bool requested = false;
         bool owned = false;
+        var media = cloud.Media;
+        string? title = null;
+        bool seasonRequired = false;
+        bool Matches(RecentItem card) => title is not null && RecentItem.Normalize(card.Title) == RecentItem.Normalize(title) &&
+            (card.Year is null || media.Year is null || card.Year == media.Year) && card.Episode == media.Episode &&
+            (card.Season == media.Season || card.Season is null && !seasonRequired);
+        bool MatchesPlayer(IntPtr handle)
+        {
+            var root = AutomationElement.FromHandle(handle);
+            var caption = root.FindFirst(TreeScope.Descendants, Id("TitleText"))?.Current.Name ?? root.Current.Name;
+            return RecentCaption.Parse([caption], 0) is { } card && Matches(card);
+        }
         var original = initial.Library != IntPtr.Zero && Placement(initial.Library) is { } placement
             ? new WindowState(placement, IsWindowVisible(initial.Library)) : (WindowState?)null;
         try
@@ -76,7 +87,6 @@ internal sealed partial class RecentReader
                     await Task.Delay(200, stop);
                 }
             }
-            var media = cloud.Media;
             string type = media.Kind == Kind.Movie ? "2" : "3";
             string tmdb = cloud.Tmdb!.Value.ToString(CultureInfo.InvariantCulture);
             async Task<string?> Lookup(string query)
@@ -95,13 +105,12 @@ internal sealed partial class RecentReader
                     if (data.Number("next_page") != page + 1) throw new InvalidDataException("媒体库搜索分页异常。");
                 }
             }
-            var title = await Lookup(media.Title);
+            title = await Lookup(media.Title);
             if (title is null)
                 foreach (var alias in await aliases(stop))
                     if ((title = await Lookup(alias)) is not null) break;
             if (title is null) throw new InvalidDataException("媒体库未找到对应 TMDB 条目。");
             var args = new List<string> { "play", "--media-type", type, "--tmdb-id", tmdb };
-            bool seasonRequired = false;
             if (media.Kind == Kind.Episode)
             {
                 LibraryOnly();
@@ -115,9 +124,6 @@ internal sealed partial class RecentReader
                 args.AddRange(["--season", media.Season!.Value.ToString(CultureInfo.InvariantCulture),
                     "--episode", media.Episode!.Value.ToString(CultureInfo.InvariantCulture)]);
             }
-            bool Matches(RecentItem card) => RecentItem.Normalize(card.Title) == RecentItem.Normalize(title) &&
-                (card.Year is null || media.Year is null || card.Year == media.Year) && card.Episode == media.Episode &&
-                (card.Season == media.Season || card.Season is null && !seasonRequired);
             LibraryOnly();
             var library = InspectClient().Library;
             if (library == IntPtr.Zero) throw new InvalidOperationException("爆米花媒体库尚未就绪。");
@@ -135,22 +141,17 @@ internal sealed partial class RecentReader
             {
                 Guard();
                 var candidate = InspectClient(processOnly: libraryProcess).Player;
-                if (candidate != IntPtr.Zero)
+                if (candidate != IntPtr.Zero && MatchesPlayer(candidate))
                 {
-                    var root = AutomationElement.FromHandle(candidate);
-                    var caption = root.FindFirst(TreeScope.Descendants, Id("TitleText"))?.Current.Name ?? root.Current.Name;
-                    if (RecentCaption.Parse([caption], 0) is { } card && Matches(card))
+                    player = candidate;
+                    owned = true;
+                    var sessions = manager.GetSessions().Where(s => s.SourceAppUserModelId.Equals("BaoMiHua.exe",
+                        StringComparison.OrdinalIgnoreCase)).ToArray();
+                    if (sessions.Length == 1 && sessions[0].GetPlaybackInfo().Controls.IsPlaybackPositionEnabled)
                     {
-                        player = candidate;
-                        owned = true;
-                        var sessions = manager.GetSessions().Where(s => s.SourceAppUserModelId.Equals("BaoMiHua.exe",
-                            StringComparison.OrdinalIgnoreCase)).ToArray();
-                        if (sessions.Length == 1 && sessions[0].GetPlaybackInfo().Controls.IsPlaybackPositionEnabled)
-                        {
-                            session = sessions[0];
-                            duration = session.GetTimelineProperties().EndTime;
-                            if (duration > TimeSpan.Zero && session.GetPlaybackInfo().PlaybackStatus is PlaybackStatus.Playing or PlaybackStatus.Paused) break;
-                        }
+                        session = sessions[0];
+                        duration = session.GetTimelineProperties().EndTime;
+                        if (duration > TimeSpan.Zero && session.GetPlaybackInfo().PlaybackStatus is PlaybackStatus.Playing or PlaybackStatus.Paused) break;
                     }
                 }
                 await Task.Delay(200, stop);
@@ -158,7 +159,7 @@ internal sealed partial class RecentReader
             void PlayerOnly()
             {
                 Guard();
-                if (!owned || InspectClient().Player != player) throw new InvalidOperationException("无法确认目标播放窗口。");
+                if (!owned || InspectClient().Player != player || !MatchesPlayer(player)) throw new InvalidOperationException("无法确认目标播放窗口。");
             }
             PlayerOnly();
             if (session is null || duration <= TimeSpan.Zero) throw new InvalidOperationException("播放器未提供可定位的媒体会话。");
@@ -236,16 +237,16 @@ internal sealed partial class RecentReader
         }
         finally
         {
-            if (LastInput() == input && DesktopAvailable())
+            if ((trigger == ScanTrigger.Manual || LastInput() == input) && DesktopAvailable())
             {
-                // A slow launch can leave an unrecognized player after a failed command.
-                // Only close the window from this library process while input ownership is unchanged.
+                // With concurrent input, only close a player still showing our requested title.
                 if (requested && libraryProcess.HasValue && InspectClient(processOnly: libraryProcess).Player is var opened &&
-                    opened != IntPtr.Zero && (!owned || opened == player)) ClosePlayer(opened);
-                if (launched is not null) CloseLaunched(launched, input);
+                    opened != IntPtr.Zero && (!owned || opened == player) && (LastInput() == input || MatchesPlayer(opened)))
+                    ClosePlayer(opened);
+                if (launched is not null) CloseLaunched(launched, trigger, input);
                 else if (original is { } state && InspectClient().Activity == ClientActivity.Library)
                     RestoreWindow(initial.Library, state, null);
-                if (foreground != IntPtr.Zero && IsClientSurface(GetForegroundWindow()) && foreground != GetForegroundWindow())
+                if (LastInput() == input && foreground != IntPtr.Zero && IsClientSurface(GetForegroundWindow()) && foreground != GetForegroundWindow())
                     SetForegroundWindow(foreground);
             }
             launched?.Dispose();

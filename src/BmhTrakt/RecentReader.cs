@@ -38,7 +38,7 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
             if (client.Activity == ClientActivity.Playing) return Unavailable("检测到爆米花播放界面，等待播放退出。");
             var window = client.Library;
             var input = LastInput();
-            bool CanRestoreScroll() => ViewInterruption(window, input) is null;
+            bool CanRestoreScroll() => ViewInterruption(trigger, window, input) is null;
             if (window != IntPtr.Zero && IsWindowVisible(window) && ReadPage(window, stop, () => DesktopAvailable() &&
                     CanRestoreScroll() && (trigger != ScanTrigger.Scheduled || LastInput() == input || GetForegroundWindow() != window),
                     CanRestoreScroll, trigger != ScanTrigger.Scheduled || GetForegroundWindow() != window) is { } background)
@@ -67,12 +67,12 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
         TabIdentity? recentTab = null;
         bool changedTab = false;
         bool changedVisibility = false;
-        bool MayRestoreView() => ViewInterruption(window, initialInput, temporaryPlacement) is null;
+        bool MayRestoreView() => ViewInterruption(trigger, window, initialInput, temporaryPlacement) is null;
 
         string? WaitReason()
         {
             if (!DesktopAvailable()) return "桌面未解锁，等待下轮检查。";
-            if (ViewInterruption(window, initialInput, temporaryPlacement) is { } interruption) return interruption;
+            if (ViewInterruption(trigger, window, initialInput, temporaryPlacement) is { } interruption) return interruption;
             if (trigger == ScanTrigger.Scheduled)
             {
                 if (initialInput is null || LastInput() != initialInput) return "键鼠状态发生变化，已结束读取。";
@@ -147,6 +147,7 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
             bool CanContinue() => WaitReason() is null && InspectClient().Activity == ClientActivity.Library;
             for (int i = 0; i < 20 && CanContinue(); i++)
             {
+                if (trigger == ScanTrigger.Manual && !selector.Current.IsSelected) selector.Select();
                 if (ReadPage(window, stop, () => WaitReason() is null, MayRestoreView) is { Success: true } result
                     && CanContinue()) return result;
                 StopWait(stop, 250);
@@ -165,7 +166,7 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
             try
             {
                 if (launched is not null)
-                    restoreIssue = CloseLaunched(launched, initialInput);
+                    restoreIssue = CloseLaunched(launched, trigger, initialInput);
                 else if (saved is { } original && MayRestoreView())
                     restoreIssue = RestoreWindow(window, original, changedTab ? recentTab : null, changedVisibility);
             }

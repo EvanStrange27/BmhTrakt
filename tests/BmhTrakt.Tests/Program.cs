@@ -107,15 +107,30 @@ Check(RecentReader.AutoBlackWait(AutoBlackState.Black) is null &&
     RecentReader.AutoBlackWait(AutoBlackState.Bright) is not null &&
     RecentReader.AutoBlackWait(AutoBlackState.Unavailable) is not null, "automatic recovery requires a confirmed AutoBlack blackout");
 
-Check(RecentReader.ReadInterruption(true, 41, 41, true, true) is null,
-    "automatic window placement changes during a manual read cannot establish user input");
-Check(RecentReader.ReadInterruption(true, 41, 42, true, false) is not null &&
-    RecentReader.ReadInterruption(true, 41, 42, false, false) is null &&
-    RecentReader.ReadInterruption(true, 41, 42, false, true) is not null,
+Check(RecentReader.ReadInterruption(ScanTrigger.Scheduled, true, 41, 41, true, true) is null,
+    "automatic window placement changes during a scheduled read cannot establish user input");
+Check(RecentReader.ReadInterruption(ScanTrigger.Scheduled, true, 41, 42, true, false) is not null &&
+    RecentReader.ReadInterruption(ScanTrigger.Scheduled, true, 41, 42, false, false) is null &&
+    RecentReader.ReadInterruption(ScanTrigger.Scheduled, true, 41, 42, false, true) is not null,
     "yield on new client input or a concurrent move, allow unrelated input");
-Check(RecentReader.ReadInterruption(false, 41, 41, true, false) is not null &&
-    RecentReader.ReadInterruption(true, null, null, true, false) is not null,
+Check(RecentReader.ReadInterruption(ScanTrigger.Scheduled, false, 41, 41, true, false) is not null &&
+    RecentReader.ReadInterruption(ScanTrigger.Scheduled, true, null, null, true, false) is not null,
     "closed windows and unknown input cannot pass the ownership check");
+Check(RecentReader.ReadInterruption(ScanTrigger.Manual, true, 41, 42, true, true) is null &&
+    RecentReader.ReadInterruption(ScanTrigger.Manual, true, null, null, true, false) is null &&
+    RecentReader.ReadInterruption(ScanTrigger.Manual, false, 41, 42, true, true) is not null,
+    "manual reads ignore foreground input and placement changes but require a valid window");
+Check(RecentReader.ReadInterruption(ScanTrigger.PlaybackExit, true, 41, 42, true, false) is not null,
+    "playback-exit reads still yield to input in BaoMiHua");
+Check(RecentReader.WriteInputInterruption(ScanTrigger.Manual, 41, 42, 43) is null &&
+    RecentReader.WriteInputInterruption(ScanTrigger.Manual, null, null, 43) is null,
+    "manual resume writes proceed across new, recent, or unavailable input timestamps");
+foreach (var automatic in new[] { ScanTrigger.Scheduled, ScanTrigger.PlaybackExit })
+    Check(RecentReader.WriteInputInterruption(automatic, 41, 42, 3000) is not null &&
+        RecentReader.WriteInputInterruption(automatic, 41, 41, 43) is not null &&
+        RecentReader.WriteInputInterruption(automatic, null, null, 3000) is not null &&
+        RecentReader.WriteInputInterruption(automatic, 41, 41, 3000) is null,
+        $"{automatic} resume writes require known, unchanged, idle input");
 var schedule = new ScanSchedule();
 Check(ScanSchedule.DefaultMinutes == 60 && ScanSchedule.TryMinutes(" 45 ", out var minutes) && minutes == 45
     && new[] { "", "0", "-1", "1.5", "2147483648" }.All(value => !ScanSchedule.TryMinutes(value, out _)),
