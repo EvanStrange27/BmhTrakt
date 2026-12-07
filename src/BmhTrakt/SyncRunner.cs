@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -49,8 +50,16 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                 Preview result;
                 try
                 {
-                    if (manual) temporary = await Task.Run(() => reader.BeginManualScan(stop), stop);
-                    result = await ScanOnceAsync(trigger, input, stop);
+                    ReadResult? preparationFailure = null;
+                    if (manual)
+                    {
+                        try { temporary = await Task.Run(() => reader.BeginManualScan(stop), stop); }
+                        catch (Exception e) when (!stop.IsCancellationRequested)
+                        {
+                            preparationFailure = new(false, e.Message, [], true);
+                        }
+                    }
+                    result = await ScanOnceAsync(trigger, input, stop, preparationFailure);
                     if (manual)
                     {
                         var lines = result.ResumeLines?.ToList() ?? new();
@@ -58,7 +67,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                         {
                             lines.Add("本轮重试（重新读取两端进度）");
                             var first = result;
-                            result = await ScanOnceAsync(trigger, input, stop);
+                            result = await ScanOnceAsync(trigger, input, stop, preparationFailure);
                             if (result.ResumeLines is not null) lines.AddRange(result.ResumeLines);
                             result = result with
                             {
@@ -86,14 +95,15 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
         finally { if (manual) Volatile.Write(ref manualRequested, 0); }
     }
 
-    private async Task<Preview> ScanOnceAsync(ScanTrigger trigger, uint? input, CancellationToken stop)
+    private async Task<Preview> ScanOnceAsync(ScanTrigger trigger, uint? input, CancellationToken stop,
+        ReadResult? preparationFailure)
     {
         var lines = new Dictionary<string, string>();
         var read = new ReadResult(false, "本轮失败", Array.Empty<RecentItem>());
         var live = Live;
         try
         {
-            read = await Task.Run(() => reader.Read(trigger, stop), stop);
+            read = preparationFailure ?? await Task.Run(() => reader.Read(trigger, stop), stop);
             var changes = new List<Change>();
             var newDrafts = new List<Media>();
             var note = read.Message;
@@ -105,11 +115,34 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                 if (live) store.SetJson("unprocessed", rounds);
             }
             if (!trakt.IsAuthorized) note += " 登录 Trakt 后可读取云端续播。";
-            var cloud = trakt.IsAuthorized ? await trakt.PlaybackAsync(stop) : new Dictionary<string, CloudPause>();
             var writes = store.GetJson<Dictionary<string, ResumeWrite>>("resume_writes") ?? new();
             var cached = store.GetJson<WatchedEpisodes>("cloud_watched_episodes");
-            var watched = trakt.IsAuthorized ? await trakt.WatchedEpisodesAsync(cached, stop) : new WatchedEpisodes("", []);
-            if (trakt.IsAuthorized && live && Live) store.ApplyWatchedEpisodes(watched, watched != cached, writes);
+            var activities = trakt.IsAuthorized ? await trakt.LastActivitiesAsync(stop) : (JsonElement?)null;
+            var watched = activities is { } activity
+                ? await trakt.WatchedEpisodesAsync(cached, stop, activity, includeMedia: live) : new WatchedEpisodes("", []);
+            if (activities.HasValue && live && Live) store.ApplyWatchedEpisodes(watched, watched != cached, writes);
+            Dictionary<string, int>? scores = null;
+            if (activities is { } ratingActivity && live && Live)
+            {
+                try { scores = await RefreshPersonalRatingsAsync(ratingActivity, stop); }
+                catch (Exception error) when (!stop.IsCancellationRequested)
+                {
+                    note += $" Trakt 个人评分待重试：{error.Message}";
+                }
+                if (scores is not null)
+                {
+                    try
+                    {
+                        var added = await ImportRatingHistoryAsync(ratingActivity, watched, scores, stop);
+                        if (added > 0) note += $" 已从 Trakt 补入 {added} 条待评分。";
+                    }
+                    catch (Exception error) when (!stop.IsCancellationRequested)
+                    {
+                        note += $" Trakt 待评分补录待重试：{error.Message}";
+                    }
+                }
+            }
+            var cloud = activities.HasValue ? await trakt.PlaybackAsync(stop) : new Dictionary<string, CloudPause>();
             CatalogResult? latest = null;
             IReadOnlyList<ListedItem>? previous = null;
             if (rounds.Count > 0 && trakt.ClientId is not null)
@@ -147,7 +180,17 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                     changes.AddRange(delta);
                     var snapshot = hasSnapshot ? SyncRules.NextBaseline(prior, catalog.Items)
                         .Select(i => watched.Contains(i.Media) ? i with { Progress = 100 } : i).ToArray() : null;
-                    if (live) newDrafts.AddRange(store.SaveRound(snapshot, delta, round.At, rounds.Skip(i + 1).ToArray()));
+                    if (live)
+                    {
+                        var completed = catalog.Items.Where(item => !watched.Contains(item.Media) &&
+                            !ResumeRules.OwnsProgress(item, writes) &&
+                            (!cloud.TryGetValue(item.Media.Key, out var pause) ||
+                                ResumeRules.Decide(pause, item.Progress, writes.GetValueOrDefault(item.Media.Key)) == ResumeAction.Export) &&
+                            item.Progress >= SyncRules.Threshold(item.Media,
+                                catalog.Shows.GetValueOrDefault(item.Media.ShowId ?? -1), round.At))
+                            .Select(item => item.Media).ToArray();
+                        newDrafts.AddRange(store.SaveRound(snapshot, delta, round.At, rounds.Skip(i + 1).ToArray(), completed, scores));
+                    }
                     else if (snapshot is not null) store.SetJson(key, snapshot);
                     if (snapshot is not null)
                     {
@@ -165,7 +208,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                     .Where(e => watched.Contains(e) && cached?.Contains(e) != true))
                     lines[episode.Key] = episode.Label + " · Trakt 已看完";
             }
-            var resume = await ReconcilePlaybackAsync(cloud, watched, latest, writes, trigger, live, input, now, lines, newDrafts, stop);
+            var resume = await ReconcilePlaybackAsync(cloud, watched, latest, writes, trigger, live, input, now, lines, newDrafts, scores, stop);
             note += resume.Message;
             var pending = Mappings.Read().Length;
             if (pending > 0) note += $" {pending} 条待匹配 Trakt。";
@@ -197,10 +240,46 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
         }
     }
 
+    private async Task<Dictionary<string, int>> RefreshPersonalRatingsAsync(JsonElement activities,
+        CancellationToken stop)
+    {
+        var cached = store.GetJson<Dictionary<Kind, PersonalRatings>>("cloud_personal_ratings") ?? new();
+        var refreshed = new Dictionary<Kind, PersonalRatings>();
+        foreach (var (kind, type) in new[] { (Kind.Movie, "movies"), (Kind.Episode, "episodes"), (Kind.Season, "seasons") })
+            refreshed[kind] = await trakt.PersonalRatingsAsync(activities, kind, type, cached.GetValueOrDefault(kind), stop);
+        var scores = refreshed.Values.SelectMany(ratings => ratings.Scores).ToDictionary(entry => entry.Key, entry => entry.Value);
+        stop.ThrowIfCancellationRequested();
+        if (Live && refreshed.Any(pair => pair.Value != cached.GetValueOrDefault(pair.Key)))
+            store.ApplyPersonalRatings(refreshed, scores);
+        return scores;
+    }
+
+    private async Task<int> ImportRatingHistoryAsync(JsonElement activities, WatchedEpisodes episodes,
+        Dictionary<string, int> scores, CancellationToken stop)
+    {
+        var cached = store.GetJson<WatchedMovies>("cloud_watched_movies");
+        var movies = await trakt.WatchedMoviesAsync(activities, cached, stop);
+        stop.ThrowIfCancellationRequested();
+        if (!Live) return 0;
+        if (movies != cached) store.SetJson("cloud_watched_movies", movies);
+        var previous = store.GetJson<RatingHistory>("rating_history");
+        if (previous?.Matches(movies, episodes) == true) return 0;
+        var items = new Dictionary<string, Media>();
+        foreach (var movie in movies.Items.Reverse()) items.TryAdd(movie.Key, movie);
+        foreach (var episode in (episodes.Items ?? []).Reverse())
+        {
+            items.TryAdd(episode.Key, episode);
+            if (await trakt.WatchedSeasonAsync(episode, stop) is { } season) items.TryAdd(season.Key, season);
+        }
+        var current = new RatingHistory(movies.Revision, episodes.Revision, items.Keys.ToHashSet());
+        stop.ThrowIfCancellationRequested();
+        return Live ? store.ImportRatingHistory(current, previous, items.Values, scores) : 0;
+    }
+
     private async Task<(bool Retry, string Message)> ReconcilePlaybackAsync(
         Dictionary<string, CloudPause> cloud, WatchedEpisodes watched, CatalogResult? latest, Dictionary<string, ResumeWrite> writes,
         ScanTrigger trigger, bool live, uint? input, DateTimeOffset now, Dictionary<string, string> lines,
-        List<Media> newDrafts, CancellationToken stop)
+        List<Media> newDrafts, IReadOnlyDictionary<string, int>? scores, CancellationToken stop)
     {
         bool retry = false;
         int imported = 0, deferred = 0;
@@ -270,7 +349,7 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                     {
                         var show = resolved.Shows.GetValueOrDefault(media.ShowId ?? -1);
                         newDrafts.AddRange(store.SaveRound(null,
-                            [new(match.Media, progress, progress >= SyncRules.Threshold(match.Media, show, now))], now));
+                            [new(match.Media, progress, progress >= SyncRules.Threshold(match.Media, show, now))], now, scores: scores));
                     }
                 }
                 Report(label + $" · 已保存 {progress:0.##}%");

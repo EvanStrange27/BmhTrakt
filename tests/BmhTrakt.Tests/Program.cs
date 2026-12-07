@@ -6,6 +6,7 @@ using BmhTrakt;
 
 if (args is ["--mock-ratings"]) { await McpRatingChecks.ServeAsync(); return; }
 if (args is ["--mcp-smoke"]) { await McpRatingChecks.LiveSmokeAsync(); return; }
+if (args is ["--notification-smoke"]) { await RatingNoticeChecks.RunLiveAsync(); return; }
 
 var checks = 0;
 var now = DateTimeOffset.Parse("2026-12-01T00:00:00Z");
@@ -333,6 +334,7 @@ finally
         if (File.Exists(database + suffix)) File.Delete(database + suffix);
 }
 await ResumeChecks.RunAsync(Check);
+await RatingSyncChecks.RunAsync(Check);
 await ManualBatchChecks.RunAsync(Check);
 await AudienceCacheChecks.RunAsync(Check);
 ImdbVerificationChecks.Run(Check);

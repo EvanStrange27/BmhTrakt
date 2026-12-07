@@ -54,7 +54,8 @@ internal static class ResumeChecks
                             source.Writes == 0 && api.Uploads == 1 && store.Queue().Count == 0 &&
                             store.GetJson<List<ListedItem>>("baseline")!.Single().Progress == 100 &&
                             !store.GetJson<Dictionary<string, ResumeWrite>>("resume_writes")!.ContainsKey(media.Key) &&
-                            store.ReadDrafts().Count == 0, "cloud history clears stale pauses, wins over cloud and local playback, and avoids ratings");
+                            store.FindDraft(media.Key) is { State: "new" } && store.ReadDrafts().Count == 1,
+                            "cloud history clears stale pauses, wins over playback, and invites a newly watched episode once");
                         store.SaveRound(null, [queued], DateTimeOffset.UtcNow);
                         await runner.SendPendingAsync(default, acquire: true);
                         check(store.Queue().Count == 0 && api.Uploads == 1, "standalone queue delivery rechecks cloud completion");
@@ -113,13 +114,27 @@ internal static class ResumeChecks
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken stop)
         {
             var title = new { title = "Title", year = 2020, ids = new { trakt = 10, tmdb = 20 } };
-            var ep = new { number = 2, season = 1, ids = new { trakt = 11, tmdb = 22 }, first_aired = "2020-01-01T00:00:00Z" };
-            var previous = new { number = 1, season = 1, ids = new { trakt = 9, tmdb = 21 }, first_aired = "2020-01-01T00:00:00Z" };
+            var ep = new { number = 2, season = 1, ids = new { trakt = 11, tmdb = 22 }, first_aired = "2020-01-01T00:00:00Z", episode_type = "standard" };
+            var previous = new { number = 1, season = 1, ids = new { trakt = 9, tmdb = 21 }, first_aired = "2020-01-01T00:00:00Z", episode_type = "standard" };
             object body;
             switch (request.RequestUri!.AbsolutePath)
             {
-                case "/sync/last_activities": body = new { episodes = new { watched_at = (Watched || PreviousWatched) ? "2026-02-01T00:00:00Z" : "2026-01-01T00:00:00Z" } }; break;
-                case "/sync/history/episodes": body = Watched ? new[] { new { episode = ep } } : PreviousWatched ? new[] { new { episode = previous } } : Array.Empty<object>(); break;
+                case "/sync/last_activities":
+                    body = new
+                    {
+                        movies = new { watched_at = "old", rated_at = "old" },
+                        episodes = new { watched_at = Watched || PreviousWatched ? "new" : "old", rated_at = "old" },
+                        seasons = new { rated_at = "old" }
+                    };
+                    break;
+                case "/sync/history/episodes":
+                    body = Watched ? new[] { new { episode = ep, show = title } } :
+                        PreviousWatched ? new[] { new { episode = previous, show = title } } : Array.Empty<object>();
+                    break;
+                case "/sync/history/movies":
+                case "/sync/ratings/movies":
+                case "/sync/ratings/episodes":
+                case "/sync/ratings/seasons": body = Array.Empty<object>(); break;
                 case "/sync/playback/movies":
                     body = episode ? Array.Empty<object>() : new[] { new { type = "movie", movie = title, progress = Progress } };
                     break;

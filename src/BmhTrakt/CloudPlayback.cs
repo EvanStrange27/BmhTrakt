@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 namespace BmhTrakt;
 
 internal sealed record CloudPause(Media Media, int? Tmdb, double Progress);
-internal sealed record WatchedEpisodes(string Revision, HashSet<int> Ids)
+internal sealed record WatchedEpisodes(string Revision, HashSet<int> Ids, Media[]? Items = null)
 {
     public bool Contains(Media media) => media.Kind == Kind.Episode && Ids.Contains(media.Id);
 }
@@ -37,50 +37,51 @@ internal static class ResumeRules
     public static IReadOnlyList<Change> Compare(IReadOnlyList<ListedItem> prior, IReadOnlyList<ListedItem> current,
         Dictionary<int, ShowCatalog> shows, DateTimeOffset at, Dictionary<string, ResumeWrite> writes)
     {
-        var owned = current.Where(item => writes.TryGetValue(item.Media.Key, out var write) &&
-            (write.Saved is not double saved || Math.Abs(saved - item.Progress) < 0.005)).ToArray();
+        var owned = current.Where(item => OwnsProgress(item, writes)).ToArray();
         var heads = current.Where(i => i.Media.ShowId.HasValue && i.Media.Season > 0)
             .DistinctBy(i => i.Media.ShowId).Where(owned.Contains);
         var comparison = heads.Concat(prior).DistinctBy(item => item.Media.Key).ToArray();
         return SyncRules.Compare(comparison, current, shows, at)
             .Where(change => !owned.Any(i => i.Media.Key == change.Media.Key)).ToArray();
     }
+
+    public static bool OwnsProgress(ListedItem item, Dictionary<string, ResumeWrite> writes) =>
+        writes.TryGetValue(item.Media.Key, out var write) &&
+        (write.Saved is not double saved || Math.Abs(saved - item.Progress) < 0.005);
 }
 
 internal sealed partial class TraktClient
 {
-    public async Task<WatchedEpisodes> WatchedEpisodesAsync(WatchedEpisodes? cached, CancellationToken stop)
+    public Task<JsonElement> LastActivitiesAsync(CancellationToken stop) =>
+        AuthedAsync("sync/last_activities", HttpMethod.Get, null, stop);
+
+    internal static string ActivityRevision(JsonElement activity, string kind, string field)
     {
-        var activity = await AuthedAsync("sync/last_activities", HttpMethod.Get, null, stop);
-        var stamp = activity.Prop("episodes").Prop("watched_at");
-        var revision = stamp.ValueKind switch
+        var stamp = activity.Prop(kind).Prop(field);
+        return stamp.ValueKind switch
         {
             JsonValueKind.String => stamp.GetString()!,
             JsonValueKind.Null => "",
-            _ => throw new InvalidDataException("Trakt 未提供单集观看历史的更新时间。")
+            _ => throw new InvalidDataException($"Trakt 未提供 {kind}/{field} 的更新时间。")
         };
-        if (cached?.Revision == revision) return cached;
+    }
+
+    public async Task<WatchedEpisodes> WatchedEpisodesAsync(WatchedEpisodes? cached, CancellationToken stop,
+        JsonElement? activities = null, bool includeMedia = false)
+    {
+        var revision = ActivityRevision(activities ?? await LastActivitiesAsync(stop), "episodes", "watched_at");
+        if (cached?.Revision == revision && (!includeMedia || cached.Items is not null)) return cached;
         var ids = new HashSet<int>();
-        const int limit = 250;
-        for (int page = 1; ; page++)
+        var items = new List<Media>();
+        var path = includeMedia ? "sync/history/episodes?extended=full" : "sync/history/episodes";
+        await ReadSyncPagesAsync(path, row =>
         {
-            int? last = null;
-            var rows = await AuthedAsync($"sync/history/episodes?page={page}&limit={limit}", HttpMethod.Get, null, stop,
-                response =>
-                {
-                    if (response.Headers.TryGetValues("X-Pagination-Page-Count", out var values) &&
-                        int.TryParse(values.FirstOrDefault(), out int count)) last = count;
-                });
-            if (rows.ValueKind != JsonValueKind.Array) throw new InvalidDataException("Trakt 单集观看历史格式异常。");
-            foreach (var row in rows.EnumerateArray())
-            {
-                if (row.Prop("episode").Prop("ids").Number("trakt") is not int id)
-                    throw new InvalidDataException("Trakt 单集观看记录缺少标识。");
-                ids.Add(id);
-            }
-            if (last.HasValue ? page >= last : rows.GetArrayLength() < limit) break;
-        }
-        return new(revision, ids);
+            if (row.Prop("episode").Prop("ids").Number("trakt") is not int id || id <= 0)
+                throw new InvalidDataException("Trakt 单集观看记录缺少标识。");
+            ids.Add(id);
+            if (includeMedia && HistoryMedia(row, Kind.Episode) is { } media) items.Add(media);
+        }, stop);
+        return new(revision, ids, includeMedia ? items.DistinctBy(media => media.Id).ToArray() : null);
     }
 
     public async Task<Dictionary<string, CloudPause>> PlaybackAsync(CancellationToken stop)

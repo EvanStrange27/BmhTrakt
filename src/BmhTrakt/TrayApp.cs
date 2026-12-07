@@ -33,6 +33,7 @@ internal sealed partial class TrayApp : Application
     private readonly ScanSchedule schedule = new();
     private int scanMinutes;
     private PlaybackMonitor? playback;
+    private RatingNotifications? ratingNotifications;
     private readonly string exePath = Environment.ProcessPath!;
     private Window? panel;
     private Forms.ToolStripMenuItem? startup;
@@ -133,6 +134,7 @@ internal sealed partial class TrayApp : Application
         tray.Visible = true;
         ResetScanTimer();
         store.RatingsChanged += WakeImdbChecks;
+        ratingNotifications = new(store, Dispatcher);
         imdbWorker = RunImdbChecksAsync(exit.Token);
         playback = new PlaybackMonitor(Dispatcher, OnPlaybackObservation, () => schedule.HasPlaybackRequest, () => runner.PlaybackRevision);
         if (args.Data is AppNotificationActivatedEventArgs opening) DispatchNotification(opening);
@@ -219,7 +221,7 @@ internal sealed partial class TrayApp : Application
 
     private void NotifyPending()
     {
-        foreach (var draft in store.ReadDrafts().Where(item => item.State == "new"))
+        foreach (var draft in store.ReadDrafts().Where(item => item.State == "new" && !item.FullyPublished()))
         {
             var subject = draft.Media.Kind switch
             {
@@ -231,8 +233,8 @@ internal sealed partial class TrayApp : Application
                 .AddText(subject).AddText(draft.Media.Label)
                 .AddButton(Button("去评分", "rate")).AddButton(Button("稍后", "later"))
                 .AddButton(Button("跳过", "skip")).BuildNotification();
-            notification.Tag = $"{(int)draft.Media.Kind}-{draft.Media.Id.ToString(CultureInfo.InvariantCulture)}";
-            notification.Group = "ratings";
+            notification.Tag = RatingNotifications.Tag(draft.Media);
+            notification.Group = RatingNotifications.Group;
             if (TryShowNotification(notification)) store.SaveDraft(draft with { State = "pending" });
         }
     }
@@ -267,7 +269,7 @@ internal sealed partial class TrayApp : Application
                 sourcePath?.Focus();
                 return;
         }
-        if (key is null || store.FindDraft(key) is not { } draft) return;
+        if (key is null || store.FindDraft(key) is not { } draft || draft.FullyPublished()) return;
         switch (action)
         {
             case "skip":
@@ -324,6 +326,7 @@ internal sealed partial class TrayApp : Application
         stopping = true;
         timer.Stop();
         store.RatingsChanged -= WakeImdbChecks;
+        ratingNotifications?.Dispose();
         playback?.Dispose();
         exit.Cancel();
         tray.Visible = false;

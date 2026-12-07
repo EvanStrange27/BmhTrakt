@@ -163,11 +163,13 @@ internal sealed class LocalStore : IDisposable
                     INSERT OR REPLACE INTO account_archive SELECT $old,'drafts',key,payload FROM drafts;
                     INSERT OR REPLACE INTO account_archive SELECT $old,'finishes',key,NULL FROM finishes;
                     INSERT OR REPLACE INTO account_archive SELECT $old,'settings',key,value FROM settings
-                        WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan','cloud_watched_episodes');
+                        WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan',
+                            'cloud_watched_episodes','cloud_watched_movies','cloud_personal_ratings','rating_history');
                     DELETE FROM outbox;
                     DELETE FROM drafts;
                     DELETE FROM finishes;
-                    DELETE FROM settings WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan','cloud_watched_episodes');
+                    DELETE FROM settings WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan',
+                        'cloud_watched_episodes','cloud_watched_movies','cloud_personal_ratings','rating_history');
                     INSERT INTO outbox SELECT key,payload FROM account_archive WHERE account=$new AND source='outbox';
                     INSERT INTO drafts SELECT key,payload FROM account_archive WHERE account=$new AND source='drafts';
                     INSERT INTO finishes SELECT key FROM account_archive WHERE account=$new AND source='finishes';
@@ -183,9 +185,11 @@ internal sealed class LocalStore : IDisposable
     }
 
     public IReadOnlyList<Media> SaveRound(IReadOnlyList<ListedItem>? snapshot, IReadOnlyList<Change> changes, DateTimeOffset now,
-        IReadOnlyList<ObservedRound>? remaining = null)
+        IReadOnlyList<ObservedRound>? remaining = null, IReadOnlyList<Media>? completed = null,
+        IReadOnlyDictionary<string, int>? scores = null)
     {
         var addedDrafts = new List<Media>();
+        bool addedBackfill = false;
         lock (gate)
         {
             using var tx = db.BeginTransaction();
@@ -199,19 +203,75 @@ internal sealed class LocalStore : IDisposable
                     if (Write("INSERT OR IGNORE INTO finishes VALUES ($key)", tx, ("$key", media.Key)) == 0) continue;
                     Write("DELETE FROM outbox WHERE key=$key", tx, ("$key", "pause:" + media.Key));
                     Enqueue(new(media, "watch", 0, now, change.Inferred), tx);
-                    if (AddDraft(new(media), tx)) addedDrafts.Add(media);
-                    if (SyncRules.SeasonInvitation(media) is { } season && AddDraft(new(season), tx)) addedDrafts.Add(season);
+                    if (AddDraft(RatingDraft(media, "new", scores), tx)) addedDrafts.Add(media);
+                    if (SyncRules.SeasonInvitation(media) is { } season && AddDraft(RatingDraft(season, "new", scores), tx))
+                        addedDrafts.Add(season);
                 }
                 else if (Scalar("SELECT key FROM finishes WHERE key=$key", media.Key, tx) is null)
                 {
                     Enqueue(new(media, "pause", change.Progress, now), tx);
                 }
             }
+            foreach (var media in completed ?? [])
+            {
+                addedBackfill |= AddDraft(RatingDraft(media, "pending", scores), tx);
+                if (SyncRules.SeasonInvitation(media) is { } season)
+                    addedBackfill |= AddDraft(RatingDraft(season, "pending", scores), tx);
+            }
             tx.Commit();
         }
-        if (addedDrafts.Count != 0) RatingsChanged?.Invoke();
+        if (addedDrafts.Count != 0 || addedBackfill) RatingsChanged?.Invoke();
         return addedDrafts;
     }
+
+    public int ImportRatingHistory(RatingHistory current, RatingHistory? previous,
+        IEnumerable<Media> media, IReadOnlyDictionary<string, int> scores)
+    {
+        int added = 0;
+        lock (gate)
+        {
+            using var tx = db.BeginTransaction();
+            foreach (var item in media)
+            {
+                var state = previous is not null && !previous.Keys.Contains(item.Key) ? "new" : "pending";
+                if (AddDraft(RatingDraft(item, state, scores), tx)) added++;
+            }
+            SetSetting("rating_history", JsonSerializer.Serialize(current), tx);
+            tx.Commit();
+        }
+        if (added != 0) RatingsChanged?.Invoke();
+        return added;
+    }
+
+    public void ApplyPersonalRatings(Dictionary<Kind, PersonalRatings> ratings, IReadOnlyDictionary<string, int> scores)
+    {
+        bool changed = false;
+        lock (gate)
+        {
+            var drafts = ReadDrafts();
+            using var tx = db.BeginTransaction();
+            foreach (var draft in drafts)
+            {
+                if (draft.State == "skipped" || draft.FullyPublished() ||
+                    !scores.TryGetValue(draft.Media.Key, out int score) || draft.Stars is int stars && stars != score) continue;
+                var updated = draft with { Stars = score, TraktDone = draft.Media.Kind != Kind.Movie };
+                if (updated == draft) continue;
+                WriteDraft(updated, tx);
+                if (updated.TraktDone)
+                    Write("DELETE FROM outbox WHERE key=$key AND json_extract(payload,'$.Value')=$score",
+                        tx, ("$key", "rating:" + draft.Media.Key), ("$score", score));
+                changed = true;
+            }
+            SetSetting("cloud_personal_ratings", JsonSerializer.Serialize(ratings), tx);
+            tx.Commit();
+        }
+        if (changed) RatingsChanged?.Invoke();
+    }
+
+    private static Draft RatingDraft(Media media, string state, IReadOnlyDictionary<string, int>? scores) =>
+        scores is not null && scores.TryGetValue(media.Key, out int score)
+            ? new(media, Stars: score, State: state, TraktDone: media.Kind != Kind.Movie)
+            : new(media, State: state);
 
     public void ApplyWatchedEpisodes(WatchedEpisodes watched, bool historyChanged, Dictionary<string, ResumeWrite> writes)
     {
