@@ -145,33 +145,54 @@ internal static class RatingWindowChecks
         var episode = new Draft(new(Kind.Episode, 12, "单集", Season: 1, Episode: 2), Stars: 8, ImdbDone: true);
         var season = new Draft(new(Kind.Season, 13, "整季", Season: 1), Stars: 7, TraktDone: true, DoubanDone: true);
         var unrated = new Draft(new(Kind.Movie, 14, "尚未评分的电影"));
-        static string[] Texts(Window window) => Children(window).OfType<TextBlock>().Select(t => t.Text).ToArray();
+        static string[] Labels(ListBox list) => list.Items.Cast<Draft>().Select(draft => draft.Media.Label).ToArray();
         using (var store = new LocalStore(path))
         {
             foreach (var draft in new[] { movie, episode, season, unrated }) store.SaveDraft(draft);
             var inbox = TrayApp.CreateInboxWindow(store, _ => { });
-            var texts = Texts(inbox);
+            var list = Children(inbox).OfType<ListBox>().Single();
+            var texts = Labels(list);
             check(texts.Contains(movie.Media.Label) && texts.Contains(episode.Media.Label) &&
                 texts.Contains(unrated.Media.Label) && !texts.Contains(season.Media.Label),
                 "the inbox keeps partial and unrated drafts and excludes a completed season");
             store.ConfirmWebRating(movie, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Media.Imdb)!, null);
             inbox.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
-            texts = Texts(inbox);
+            texts = Labels(list);
             check(!texts.Contains(movie.Media.Label) && texts.Contains(episode.Media.Label),
                 "the final website receipt removes a movie from an already open inbox");
             store.SaveRatingInput(episode, 8, "", true);
             store.Sent(store.Queue().Single());
             store.SaveDraft(unrated with { State = "skipped" });
             inbox.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
-            check(Texts(inbox).Contains("目前没有待评分条目。") && !Children(inbox).OfType<Button>().Any(),
+            check(list.Items.Count == 0 && Children(inbox).OfType<TextBlock>().Any(
+                    text => text.Text == "目前没有待评分条目。" && text.Visibility == Visibility.Visible),
                 "a background Trakt receipt and a skip clear the open inbox");
             inbox.Close();
         }
         using var reopened = new LocalStore(path);
         var restored = TrayApp.CreateInboxWindow(reopened, _ => { });
-        check(reopened.ReadDrafts().Count == 4 && !Children(restored).OfType<Button>().Any(),
+        check(reopened.ReadDrafts().Count == 4 && Children(restored).OfType<ListBox>().Single().Items.Count == 0,
             "completed ratings remain saved and stay out of a newly opened inbox after restart");
         restored.Close();
+
+        var history = Enumerable.Range(100, 7001).Select(id => new Media(Kind.Movie, id, $"电影 {id}")).ToArray();
+        reopened.ImportRatingHistory(new("movies", "episodes", history.Select(media => media.Key).ToHashSet()),
+            null, history, new Dictionary<string, int>());
+        Draft? opened = null;
+        var large = TrayApp.CreateInboxWindow(reopened, draft => opened = draft);
+        var grid = (Grid)large.Content;
+        grid.Measure(new Size(550, 710));
+        grid.Arrange(new Rect(0, 0, 550, 710));
+        grid.UpdateLayout();
+        var backlog = Children(large).OfType<ListBox>().Single();
+        check(backlog.Items.Count == history.Length && backlog.ItemContainerGenerator.ContainerFromIndex(0) is ListBoxItem &&
+            backlog.ItemContainerGenerator.ContainerFromIndex(history.Length - 1) is null,
+            "a full history backlog realizes only nearby cards");
+        var first = (ListBoxItem)backlog.ItemContainerGenerator.ContainerFromIndex(0);
+        var card = (StackPanel)((Border)first.Content).Child;
+        card.Children.OfType<Button>().Single().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        check(opened?.Media.Key == history[^1].Key, "a realized card opens the correct newest rating");
+        large.Close();
     }
 
     private static IEnumerable<DependencyObject> Children(DependencyObject parent)

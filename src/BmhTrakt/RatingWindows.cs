@@ -24,32 +24,30 @@ internal sealed partial class TrayApp
     internal static Window CreateInboxWindow(LocalStore store, Action<Draft> openRating)
     {
         var ui = new Ui();
-        var body = ui.Body();
+        var body = new Grid { Margin = new Thickness(26, 22, 26, 24) };
+        body.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        body.RowDefinitions.Add(new());
         body.Children.Add(ui.Label("待评分", 27));
-        var cards = new StackPanel();
+        var cards = new RatingInboxList(ui, draft =>
+        {
+            if (store.FindDraft(draft.Media.Key) is { } latest && Pending(latest)) openRating(latest);
+        });
+        var empty = ui.Label("目前没有待评分条目。", muted: true);
+        Grid.SetRow(cards, 1);
+        Grid.SetRow(empty, 1);
         body.Children.Add(cards);
-        var window = ui.Window("爆米花同步 · 待评分", 570, 740, body);
+        body.Children.Add(empty);
+        var window = ui.Window("爆米花同步 · 待评分", 570, 740, body, scrollable: false);
         bool closed = false;
         int refreshQueued = 0;
 
         static bool Pending(Draft draft) => draft.State != "skipped" && !draft.FullyPublished();
         void Refresh()
         {
-            cards.Children.Clear();
-            foreach (var draft in store.ReadDrafts().Where(Pending).Reverse())
-            {
-                var card = new StackPanel();
-                card.Children.Add(ui.Label(draft.Media.Label, 17));
-                var status = string.Join(" · ", RatingSites.For(draft.Media.Kind).Select(s => s.Name() + " " +
-                    (draft.Published(s) ? "已提交" : s == RatingSite.Imdb ? draft.ImdbCheck?.Label ?? "待提交" : "待提交")));
-                card.Children.Add(ui.Label(draft.Stars is int stars ? $"{stars}/10 · {status}" : "尚未评分", muted: true));
-                card.Children.Add(ui.Button("打开评分", (_, _) =>
-                {
-                    if (store.FindDraft(draft.Media.Key) is { } latest && Pending(latest)) openRating(latest);
-                }));
-                cards.Children.Add(ui.Card(card));
-            }
-            if (cards.Children.Count == 0) cards.Children.Add(ui.Label("目前没有待评分条目。", muted: true));
+            var pending = store.ReadDrafts().Where(Pending).Reverse().ToArray();
+            cards.ItemsSource = pending;
+            cards.Visibility = pending.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            empty.Visibility = pending.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         void QueueRefresh()
@@ -417,5 +415,48 @@ internal sealed partial class TrayApp
 
         Refresh();
         return window;
+    }
+}
+
+internal sealed class RatingInboxList : ListBox
+{
+    private readonly Ui ui;
+    private readonly Action<Draft> openRating;
+
+    public RatingInboxList(Ui ui, Action<Draft> openRating)
+    {
+        this.ui = ui;
+        this.openRating = openRating;
+        Background = Brushes.Transparent;
+        BorderThickness = new Thickness(0);
+        Padding = new Thickness(0);
+        ItemsPanel = new ItemsPanelTemplate(new FrameworkElementFactory(typeof(VirtualizingStackPanel)));
+        VirtualizingPanel.SetIsVirtualizing(this, true);
+        VirtualizingPanel.SetVirtualizationMode(this, VirtualizationMode.Recycling);
+        VirtualizingPanel.SetScrollUnit(this, ScrollUnit.Pixel);
+        ScrollViewer.SetCanContentScroll(this, true);
+        ScrollViewer.SetHorizontalScrollBarVisibility(this, ScrollBarVisibility.Disabled);
+    }
+
+    protected override DependencyObject GetContainerForItemOverride() =>
+        new ListBoxItem { HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(0) };
+
+    protected override void PrepareContainerForItemOverride(DependencyObject element, object item)
+    {
+        base.PrepareContainerForItemOverride(element, item);
+        if (element is not ListBoxItem container || item is not Draft draft) return;
+        var card = new StackPanel();
+        card.Children.Add(ui.Label(draft.Media.Label, 17));
+        var status = string.Join(" · ", RatingSites.For(draft.Media.Kind).Select(site => site.Name() + " " +
+            (draft.Published(site) ? "已提交" : site == RatingSite.Imdb ? draft.ImdbCheck?.Label ?? "待提交" : "待提交")));
+        card.Children.Add(ui.Label(draft.Stars is int stars ? $"{stars}/10 · {status}" : "尚未评分", muted: true));
+        card.Children.Add(ui.Button("打开评分", (_, _) => openRating(draft)));
+        container.Content = ui.Card(card);
+    }
+
+    protected override void ClearContainerForItemOverride(DependencyObject element, object item)
+    {
+        if (element is ListBoxItem container) container.ClearValue(ContentControl.ContentProperty);
+        base.ClearContainerForItemOverride(element, item);
     }
 }

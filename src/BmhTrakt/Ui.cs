@@ -40,20 +40,21 @@ internal sealed class Ui
 
     private static Brush Hex(int color) => new SolidColorBrush(Color.FromRgb((byte)(color >> 16), (byte)(color >> 8), (byte)color));
 
-    public Window Window(string title, double width, double height, Panel body)
+    public Window Window(string title, double width, double height, Panel body, bool scrollable = true)
     {
-        var scroll = new ScrollViewer
+        UIElement content = scrollable ? new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             Content = body
-        };
+        } : body;
         return new Window
         {
-            Title = title, Width = width, SizeToContent = SizeToContent.Height, MaxHeight = height,
+            Title = title, Width = width, Height = scrollable ? double.NaN : height,
+            SizeToContent = scrollable ? SizeToContent.Height : SizeToContent.Manual, MaxHeight = height,
             MinWidth = Math.Min(460, width), WindowStartupLocation = WindowStartupLocation.CenterScreen,
             FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI"), FontSize = 14,
-            Background = Canvas, Foreground = Text, Content = scroll
+            Background = Canvas, Foreground = Text, Content = content
         };
     }
 
