@@ -148,7 +148,10 @@ internal static class RatingWindowChecks
         static string[] Labels(ListBox list) => list.Items.Cast<Draft>().Select(draft => draft.Media.Label).ToArray();
         using (var store = new LocalStore(path))
         {
-            foreach (var draft in new[] { movie, episode, season, unrated }) store.SaveDraft(draft);
+            var drafts = new[] { movie, episode, season, unrated };
+            foreach (var draft in drafts) store.SaveDraft(draft);
+            store.SetJson("rating_history", new RatingHistory("movies", "episodes",
+                drafts.ToDictionary(draft => draft.Media.Key, _ => DateTimeOffset.UtcNow.AddHours(-1))));
             var inbox = TrayApp.CreateInboxWindow(store, _ => { });
             var list = Children(inbox).OfType<ListBox>().Single();
             var texts = Labels(list);
@@ -176,7 +179,8 @@ internal static class RatingWindowChecks
         restored.Close();
 
         var history = Enumerable.Range(100, 7001).Select(id => new Media(Kind.Movie, id, $"电影 {id}")).ToArray();
-        reopened.ImportRatingHistory(new("movies", "episodes", history.Select(media => media.Key).ToHashSet()),
+        var oldest = DateTimeOffset.UtcNow.AddDays(-1);
+        reopened.ImportRatingHistory(new("movies", "episodes", history.ToDictionary(media => media.Key, media => oldest.AddSeconds(media.Id))),
             null, history, new Dictionary<string, int>());
         Draft? opened = null;
         var large = TrayApp.CreateInboxWindow(reopened, draft => opened = draft);

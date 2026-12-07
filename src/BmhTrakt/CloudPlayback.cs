@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 namespace BmhTrakt;
 
 internal sealed record CloudPause(Media Media, int? Tmdb, double Progress);
-internal sealed record WatchedEpisodes(string Revision, HashSet<int> Ids, Media[]? Items = null)
+internal sealed record WatchedEpisodes(string Revision, HashSet<int> Ids)
 {
     public bool Contains(Media media) => media.Kind == Kind.Episode && Ids.Contains(media.Id);
 }
@@ -67,21 +67,18 @@ internal sealed partial class TraktClient
     }
 
     public async Task<WatchedEpisodes> WatchedEpisodesAsync(WatchedEpisodes? cached, CancellationToken stop,
-        JsonElement? activities = null, bool includeMedia = false)
+        JsonElement? activities = null)
     {
         var revision = ActivityRevision(activities ?? await LastActivitiesAsync(stop), "episodes", "watched_at");
-        if (cached?.Revision == revision && (!includeMedia || cached.Items is not null)) return cached;
+        if (cached?.Revision == revision) return cached;
         var ids = new HashSet<int>();
-        var items = new List<Media>();
-        var path = includeMedia ? "sync/history/episodes?extended=full" : "sync/history/episodes";
-        await ReadSyncPagesAsync(path, row =>
+        await ReadSyncPagesAsync("sync/history/episodes", row =>
         {
             if (row.Prop("episode").Prop("ids").Number("trakt") is not int id || id <= 0)
                 throw new InvalidDataException("Trakt 单集观看记录缺少标识。");
             ids.Add(id);
-            if (includeMedia && HistoryMedia(row, Kind.Episode) is { } media) items.Add(media);
         }, stop);
-        return new(revision, ids, includeMedia ? items.DistinctBy(media => media.Id).ToArray() : null);
+        return new(revision, ids);
     }
 
     public async Task<Dictionary<string, CloudPause>> PlaybackAsync(CancellationToken stop)

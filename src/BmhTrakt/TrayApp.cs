@@ -221,7 +221,7 @@ internal sealed partial class TrayApp : Application
 
     private void NotifyPending()
     {
-        foreach (var draft in store.ReadDrafts().Where(item => item.State == "new" && !item.FullyPublished()))
+        foreach (var draft in store.ReadPendingRatings(DateTimeOffset.UtcNow).Where(item => item.State == "new"))
         {
             var subject = draft.Media.Kind switch
             {

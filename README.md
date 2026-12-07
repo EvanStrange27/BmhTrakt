@@ -56,7 +56,7 @@ Choose a single score from **1 to 10**. The app uses the score for each destinat
 
 Each completed movie, episode and season gets its own invitation, including episodes marked watched when you advance. A season finale produces two invitations. Open **待评分** for pending ratings. Once all destinations confirm submission, the entry leaves the list. A partially submitted rating can be retried at the remaining sites. Uncertain matches, authorization problems, repeated sync failures and recovery also appear as Windows notifications.
 
-Completed titles synced from other devices into Baomihua or Trakt also appear in **待评分**. Historical entries are added quietly, and new completions trigger reminders. Existing personal Trakt scores are prefilled. The rating reminder is removed from Windows Notification Center once all destinations confirm submission.
+**待评分** shows items watched in the last seven days according to Trakt history, including plays synced from Baomihua. Season ratings use the finale's watch time. Existing qualifying entries are added quietly, and new completions trigger reminders. Existing personal Trakt scores are prefilled. The rating reminder is removed from Windows Notification Center once all destinations confirm submission.
 
 BmhTrakt uses the local MCP tools to search and confirm your ratings. If a title has no saved match, choose the correct result or paste its official title URL. Douban needs confirmation on the first match, and a blank comment preserves any existing comment. If an IMDb confirmation is delayed, the tray reads it again using the same MCP session after you close the form or restart the app. To recheck a previous attempt after changing the session, confirm that you signed in to the original account.
 

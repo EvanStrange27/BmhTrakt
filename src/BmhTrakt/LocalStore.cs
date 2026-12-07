@@ -185,11 +185,9 @@ internal sealed class LocalStore : IDisposable
     }
 
     public IReadOnlyList<Media> SaveRound(IReadOnlyList<ListedItem>? snapshot, IReadOnlyList<Change> changes, DateTimeOffset now,
-        IReadOnlyList<ObservedRound>? remaining = null, IReadOnlyList<Media>? completed = null,
-        IReadOnlyDictionary<string, int>? scores = null)
+        IReadOnlyList<ObservedRound>? remaining = null, IReadOnlyDictionary<string, int>? scores = null)
     {
         var addedDrafts = new List<Media>();
-        bool addedBackfill = false;
         lock (gate)
         {
             using var tx = db.BeginTransaction();
@@ -212,20 +210,14 @@ internal sealed class LocalStore : IDisposable
                     Enqueue(new(media, "pause", change.Progress, now), tx);
                 }
             }
-            foreach (var media in completed ?? [])
-            {
-                addedBackfill |= AddDraft(RatingDraft(media, "pending", scores), tx);
-                if (SyncRules.SeasonInvitation(media) is { } season)
-                    addedBackfill |= AddDraft(RatingDraft(season, "pending", scores), tx);
-            }
             tx.Commit();
         }
-        if (addedDrafts.Count != 0 || addedBackfill) RatingsChanged?.Invoke();
+        if (addedDrafts.Count != 0) RatingsChanged?.Invoke();
         return addedDrafts;
     }
 
     public int ImportRatingHistory(RatingHistory current, RatingHistory? previous,
-        IEnumerable<Media> media, IReadOnlyDictionary<string, int> scores)
+        IEnumerable<Media> media, IReadOnlyDictionary<string, int>? scores)
     {
         int added = 0;
         lock (gate)
@@ -233,14 +225,26 @@ internal sealed class LocalStore : IDisposable
             using var tx = db.BeginTransaction();
             foreach (var item in media)
             {
-                var state = previous is not null && !previous.Keys.Contains(item.Key) ? "new" : "pending";
+                var state = previous?.WatchedAt is { } prior && !prior.ContainsKey(item.Key) ? "new" : "pending";
                 if (AddDraft(RatingDraft(item, state, scores), tx)) added++;
             }
             SetSetting("rating_history", JsonSerializer.Serialize(current), tx);
             tx.Commit();
         }
-        if (added != 0) RatingsChanged?.Invoke();
+        RatingsChanged?.Invoke();
         return added;
+    }
+
+    public IReadOnlyList<Draft> ReadPendingRatings(DateTimeOffset now)
+    {
+        lock (gate)
+        {
+            var watched = GetJson<RatingHistory>("rating_history")?.WatchedAt;
+            if (watched is null) return [];
+            return watched.Where(entry => RatingHistory.IsRecent(entry.Value, now))
+                .OrderByDescending(entry => entry.Value).Select(entry => FindDraft(entry.Key))
+                .OfType<Draft>().Where(draft => draft.State != "skipped" && !draft.FullyPublished()).ToArray();
+        }
     }
 
     public void ApplyPersonalRatings(Dictionary<Kind, PersonalRatings> ratings, IReadOnlyDictionary<string, int> scores)

@@ -128,8 +128,9 @@ internal static class ResumeChecks
                     };
                     break;
                 case "/sync/history/episodes":
-                    body = Watched ? new[] { new { episode = ep, show = title } } :
-                        PreviousWatched ? new[] { new { episode = previous, show = title } } : Array.Empty<object>();
+                    var at = DateTimeOffset.UtcNow.AddHours(-1);
+                    body = Watched ? new[] { new { episode = ep, show = title, watched_at = at } } :
+                        PreviousWatched ? new[] { new { episode = previous, show = title, watched_at = at } } : Array.Empty<object>();
                     break;
                 case "/sync/history/movies":
                 case "/sync/ratings/movies":

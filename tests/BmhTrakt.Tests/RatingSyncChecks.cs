@@ -27,20 +27,25 @@ internal static class RatingSyncChecks
                     store.SetJson("title:" + card.TitleKey, media);
                 store.SaveRound([.. movies.Select(movie => new ListedItem(movie, 95)), new(finale, 75)], [], DateTimeOffset.UtcNow);
                 store.SetJson("resume_writes", new Dictionary<string, ResumeWrite> { ["Movie:34"] = new(95, 95) });
+                store.SetJson("rating_history", new { MovieRevision = "old", EpisodeRevision = "old", Keys = new[] { "Movie:31" } });
+                store.SaveDraft(new(movies[0], Stars: 7, Comment: "保留的草稿", State: "pending"));
                 store.SaveDraft(new(Film(42, "跳过"), State: "skipped"));
                 store.SaveDraft(new(Episode(52), Stars: 8, State: "pending", ImdbDone: true));
                 var runner = new SyncRunner(store, source, new(store, http));
                 await runner.RunAsync(ScanTrigger.Scheduled, default);
-                check(store.ReadDrafts().Count == 2 && store.Get("rating_history") is null &&
+                check(store.ReadDrafts().Count == 3 && store.ReadPendingRatings(DateTimeOffset.UtcNow).Count == 0 &&
                     api.Count("/sync/ratings/movies") == 0, "preview does not read personal ratings or create backfill drafts");
 
                 runner.Live = true;
                 api.FailRatings = true;
                 var local = await runner.RunAsync(ScanTrigger.Scheduled, default);
-                check(local!.Message.Contains("个人评分待重试") && store.FindDraft("Movie:31") is { State: "pending" } &&
-                    store.FindDraft("Episode:71") is { State: "pending" } && store.FindDraft("Season:72") is { State: "pending" } &&
-                    store.FindDraft("Movie:34") is null && store.Get("rating_history") is null && api.Writes == 0,
-                    "an old baseline can backfill local threshold completions and a finale during a cloud rating failure");
+                var recent = store.ReadPendingRatings(DateTimeOffset.UtcNow);
+                check(local!.Message.Contains("个人评分待重试") && recent.Any(draft => draft.Media.Key == "Movie:41") &&
+                    recent.Any(draft => draft.Media.Key == "Season:61") &&
+                    recent.All(draft => draft.Media.Key is not ("Movie:31" or "Movie:34" or "Episode:71" or "Season:72")) &&
+                    store.FindDraft("Movie:31") is { Comment: "保留的草稿" } && store.FindDraft("Episode:55") is null &&
+                    api.Writes == 0,
+                    "the upgrade hides old and local-only entries while recovering recent dated Trakt watches despite a rating read failure");
 
                 var matching = new Draft(Episode(53), Stars: 8, State: "pending", ImdbDone: true);
                 store.SaveDraft(matching);
@@ -59,6 +64,14 @@ internal static class RatingSyncChecks
                     "existing drafts and explicit skips are preserved, and a confirmed score cancels a redundant upload");
                 check(api.Count("/sync/history/movies") == 2 && api.Count("/shows/50/seasons/1/info") == 1,
                     "history follows pagination and resolves a season's exact ID once");
+                var checkpoint = store.GetJson<RatingHistory>("rating_history")!;
+                check(checkpoint.WatchedAt!["Season:61"] == checkpoint.WatchedAt["Episode:51"] &&
+                    checkpoint.WatchedAt["Movie:41"] == api.Now.AddDays(-1) && api.DatedRequests == 3,
+                    "the timestamp comes from the qualifying play, replays use the latest timestamp, and only recent pages are requested");
+                check(store.ReadPendingRatings(api.Now.AddDays(8)).Count == 0 &&
+                    RatingHistory.IsRecent(api.Now.AddDays(-7), api.Now) &&
+                    !RatingHistory.IsRecent(api.Now.AddDays(-7).AddTicks(-1), api.Now),
+                    "the rolling window expires entries without a new sync and includes the exact seven-day boundary");
 
                 int ratingReads = api.Count("/sync/ratings/movies");
                 int draftCount = store.ReadDrafts().Count;
@@ -68,6 +81,8 @@ internal static class RatingSyncChecks
                 check(store.ReadDrafts().Count == draftCount + 2 &&
                     store.FindDraft("Movie:43") is { State: "new", Stars: null } &&
                     store.FindDraft("Episode:54") is { State: "new", Stars: null } &&
+                    store.ReadPendingRatings(DateTimeOffset.UtcNow).Any(draft => draft.Media.Key == "Movie:31" &&
+                        draft.Stars == 7 && draft.Comment == "保留的草稿") &&
                     api.Count("/sync/ratings/movies") == ratingReads && api.Writes == 0,
                     "new cloud completions invite once, with unchanged personal ratings reused and no watch uploads");
                 foreach (var draft in store.ReadDrafts().Where(draft => draft.State == "new"))
@@ -88,6 +103,19 @@ internal static class RatingSyncChecks
             check(restored.ReadDrafts().All(draft => draft.State != "new") && restored.Queue().Count == 0 &&
                 api.Count("/sync/history/episodes") + api.Count("/sync/history/movies") == historyReads,
                 "restart with the same cloud revision neither reloads history nor reopens invitations");
+
+            var newlyCompleted = Film(35, "本机刚看完");
+            var card35 = Card(newlyCompleted, 95);
+            restored.SetJson("title:" + card35.TitleKey, newlyCompleted);
+            source.Items = [.. source.Items, card35];
+            bool hiddenBeforeTraktReceipt = false;
+            api.BeforeWatchPost = () => hiddenBeforeTraktReceipt =
+                restored.ReadPendingRatings(DateTimeOffset.UtcNow).All(draft => draft.Media.Key != newlyCompleted.Key);
+            await reopened.RunAsync(ScanTrigger.Scheduled, default);
+            check(hiddenBeforeTraktReceipt && api.LocalWatchAt is not null &&
+                restored.ReadPendingRatings(DateTimeOffset.UtcNow).Any(draft =>
+                    draft.Media.Key == newlyCompleted.Key && draft.State == "new"),
+                "a new local finish enters the list only after its confirmed Trakt watch is read back in the same scan");
         }
         finally { Directory.Delete(directory, true); }
     }
@@ -113,18 +141,33 @@ internal static class RatingSyncChecks
     private sealed class Api : HttpMessageHandler
     {
         private readonly List<string> requests = [];
+        public DateTimeOffset Now { get; } = DateTimeOffset.UtcNow;
         public bool FailRatings;
         public bool NewHistory;
         public int Writes { get; private set; }
+        public int DatedRequests { get; private set; }
+        public DateTimeOffset? LocalWatchAt { get; private set; }
+        public Action? BeforeWatchPost { get; set; }
         public int Count(string path) => requests.Count(request => request == path);
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken stop)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken stop)
         {
             string path = request.RequestUri!.AbsolutePath;
             bool secondPage = request.RequestUri.Query.Contains("page=2", StringComparison.Ordinal);
+            if (request.RequestUri.Query.Contains("start_at=", StringComparison.Ordinal)) DatedRequests++;
             requests.Add(path);
             if (request.Method != HttpMethod.Get) Writes++;
-            if (FailRatings && path == "/sync/ratings/seasons") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests));
+            if (FailRatings && path == "/sync/ratings/seasons") return new(HttpStatusCode.TooManyRequests);
+            if (path == "/sync/history" && request.Method == HttpMethod.Post)
+            {
+                BeforeWatchPost?.Invoke();
+                using var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(stop));
+                var movie = payload.RootElement.GetProperty("movies")[0];
+                if (movie.GetProperty("ids").GetProperty("trakt").GetInt32() != 35)
+                    throw new InvalidOperationException("Unexpected local watch upload.");
+                LocalWatchAt = movie.GetProperty("watched_at").GetDateTimeOffset();
+                return new(HttpStatusCode.Created) { Content = new StringContent("""{"added":{"movies":1}}""") };
+            }
             string watchRevision = NewHistory ? "new" : "old";
             object body = path switch
             {
@@ -134,11 +177,19 @@ internal static class RatingSyncChecks
                     episodes = new { watched_at = watchRevision, rated_at = "episodes" },
                     seasons = new { rated_at = "seasons" }
                 },
-                "/sync/history/movies" when secondPage => NewHistory ? new[] { MovieHistory(42), MovieHistory(43) } : new[] { MovieHistory(42) },
-                "/sync/history/movies" => new[] { MovieHistory(41) },
+                "/sync/history/movies/35" => Array.Empty<object>(),
+                "/sync/history/movies" when !secondPage && LocalWatchAt is { } at => new[]
+                {
+                    MovieHistory(41),
+                    new { watched_at = at, movie = new { title = "本机刚看完", ids = new { trakt = 35 } } }
+                },
+                "/sync/history/movies" when secondPage => NewHistory
+                    ? new[] { MovieHistory(42), MovieHistory(43), MovieHistory(31), MovieHistory(41, 8) }
+                    : new[] { MovieHistory(42), MovieHistory(31, 8), MovieHistory(41, 8) },
+                "/sync/history/movies" => new[] { MovieHistory(41), MovieHistory(45, null) },
                 "/sync/history/episodes" => NewHistory
                     ? new[] { EpisodeHistory(51), EpisodeHistory(52), EpisodeHistory(53), EpisodeHistory(54), EpisodeHistory(51) }
-                    : new[] { EpisodeHistory(51), EpisodeHistory(52), EpisodeHistory(53) },
+                    : new[] { EpisodeHistory(51), EpisodeHistory(52), EpisodeHistory(53), EpisodeHistory(55, 8) },
                 "/sync/ratings/movies" => new[] { new { rating = 6, movie = new { ids = new { trakt = 41 } } } },
                 "/sync/ratings/episodes" => new[] { EpisodeRating(51, 9), EpisodeRating(52, 7), EpisodeRating(53, 8) },
                 "/sync/ratings/seasons" => new[] { new { rating = 7, season = new { ids = new { trakt = 61 } } } },
@@ -155,15 +206,17 @@ internal static class RatingSyncChecks
             };
             var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(body)) };
             if (path == "/sync/history/movies") response.Headers.Add("X-Pagination-Page-Count", "2");
-            return Task.FromResult(response);
+            return response;
         }
 
-        private static object MovieHistory(int id) => new { movie = new { title = $"Film {id}", ids = new { trakt = id } } };
+        private object MovieHistory(int id, int? daysAgo = 1) => new
+            { watched_at = daysAgo is int days ? Now.AddDays(-days) : (DateTimeOffset?)null, movie = new { title = $"Film {id}", ids = new { trakt = id } } };
         private static object EpisodeRating(int id, int stars) => new { rating = stars, episode = new { ids = new { trakt = id } } };
-        private static object EpisodeHistory(int id) => new
+        private object EpisodeHistory(int id, int daysAgo = 1) => new
         {
+            watched_at = Now.AddDays(-daysAgo),
             episode = new { season = 1, number = id - 48, ids = new { trakt = id },
-                episode_type = id == 51 ? "season_finale" : "standard" },
+                episode_type = id is 51 or 55 ? "season_finale" : "standard" },
             show = new { title = "Trakt show", ids = new { trakt = 50 } }
         };
     }

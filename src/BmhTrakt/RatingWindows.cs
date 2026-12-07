@@ -30,7 +30,8 @@ internal sealed partial class TrayApp
         body.Children.Add(ui.Label("待评分", 27));
         var cards = new RatingInboxList(ui, draft =>
         {
-            if (store.FindDraft(draft.Media.Key) is { } latest && Pending(latest)) openRating(latest);
+            if (store.ReadPendingRatings(DateTimeOffset.UtcNow).FirstOrDefault(item => item.Media.Key == draft.Media.Key)
+                is { } latest) openRating(latest);
         });
         var empty = ui.Label("目前没有待评分条目。", muted: true);
         Grid.SetRow(cards, 1);
@@ -41,13 +42,13 @@ internal sealed partial class TrayApp
         bool closed = false;
         int refreshQueued = 0;
 
-        static bool Pending(Draft draft) => draft.State != "skipped" && !draft.FullyPublished();
         void Refresh()
         {
-            var pending = store.ReadDrafts().Where(Pending).Reverse().ToArray();
+            var pending = store.ReadPendingRatings(DateTimeOffset.UtcNow);
+            if (cards.ItemsSource is IReadOnlyList<Draft> current && pending.SequenceEqual(current)) return;
             cards.ItemsSource = pending;
-            cards.Visibility = pending.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-            empty.Visibility = pending.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            cards.Visibility = pending.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+            empty.Visibility = pending.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
         void QueueRefresh()
@@ -60,7 +61,15 @@ internal sealed partial class TrayApp
             }, DispatcherPriority.DataBind);
         }
         store.RatingsChanged += QueueRefresh;
-        window.Closed += (_, _) => { closed = true; store.RatingsChanged -= QueueRefresh; };
+        var expiry = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMinutes(1) };
+        expiry.Tick += (_, _) => Refresh();
+        window.Loaded += (_, _) => expiry.Start();
+        window.Closed += (_, _) =>
+        {
+            closed = true;
+            expiry.Stop();
+            store.RatingsChanged -= QueueRefresh;
+        };
         Refresh();
         return window;
     }

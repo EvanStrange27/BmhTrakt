@@ -11,29 +11,39 @@ using System.Threading.Tasks;
 
 namespace BmhTrakt;
 
-internal sealed record WatchedMovies(string Revision, Media[] Items);
+internal sealed record RecentWatch(Media Media, DateTimeOffset WatchedAt);
 internal sealed record PersonalRatings(string Revision, Dictionary<string, int> Scores);
-internal sealed record RatingHistory(string MovieRevision, string EpisodeRevision, HashSet<string> Keys)
+internal sealed record RatingHistory(string MovieRevision, string EpisodeRevision, Dictionary<string, DateTimeOffset>? WatchedAt)
 {
-    public bool Matches(WatchedMovies movies, WatchedEpisodes episodes) =>
-        MovieRevision == movies.Revision && EpisodeRevision == episodes.Revision;
+    public static bool IsRecent(DateTimeOffset watchedAt, DateTimeOffset now) =>
+        watchedAt >= now.AddDays(-7) && watchedAt <= now;
+
+    public bool Matches(string movies, string episodes) =>
+        WatchedAt is not null && MovieRevision == movies && EpisodeRevision == episodes;
 }
 
 internal sealed partial class TraktClient
 {
-    public async Task<WatchedMovies> WatchedMoviesAsync(JsonElement activities, WatchedMovies? cached,
-        CancellationToken stop)
+    public async Task<IReadOnlyList<RecentWatch>> RecentRatingHistoryAsync(DateTimeOffset now, CancellationToken stop)
     {
-        var revision = ActivityRevision(activities, "movies", "watched_at");
-        if (cached?.Revision == revision) return cached;
-        var items = new Dictionary<int, Media>();
-        await ReadSyncPagesAsync("sync/history/movies", row =>
+        var start = now.UtcDateTime.AddDays(-7).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var items = new Dictionary<string, RecentWatch>();
+        foreach (var (kind, path) in new[]
         {
-            if (HistoryMedia(row, Kind.Movie) is not { } movie)
-                throw new InvalidDataException("Trakt 电影观看记录缺少影片信息。");
-            items.TryAdd(movie.Id, movie);
-        }, stop);
-        return new(revision, items.Values.ToArray());
+            (Kind.Movie, $"sync/history/movies?start_at={start}"),
+            (Kind.Episode, $"sync/history/episodes?extended=full&start_at={start}")
+        })
+        {
+            await ReadSyncPagesAsync(path, row =>
+            {
+                if (!DateTimeOffset.TryParse(row.Text("watched_at"), CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal, out var watchedAt) ||
+                    !RatingHistory.IsRecent(watchedAt, now) || HistoryMedia(row, kind) is not { } media) return;
+                if (!items.TryGetValue(media.Key, out var existing) || existing.WatchedAt < watchedAt)
+                    items[media.Key] = new(media, watchedAt);
+            }, stop);
+        }
+        return items.Values.ToArray();
     }
 
     public async Task<PersonalRatings> PersonalRatingsAsync(JsonElement activities, Kind kind, string type,
