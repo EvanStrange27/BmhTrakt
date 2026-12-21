@@ -492,7 +492,7 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
         var m = job.Media;
         if (job.Site == RatingSite.Trakt)
         {
-            if (job.AddWatch) data.Trakt.TryAdd(m.Key, new(m, job.At));
+            if (job.AddWatch) data.Trakt.TryAdd(m.Key, new(m, job.At, job.Link?.Series));
             if (receipt.Rating is int rating) data.Ratings[m.Key] = rating;
             return;
         }

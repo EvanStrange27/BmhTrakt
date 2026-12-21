@@ -26,7 +26,8 @@ internal sealed record WatchSeason(Media Season, Media[] Episodes, int Count)
 }
 
 internal sealed record WatchShow(int Id, string Title, string? Imdb, bool Ended, WatchSeason[] Seasons, DateTimeOffset At);
-internal sealed record WatchBinding(Media Media, string? Douban, string? WholeSeries = null);
+internal sealed record WatchBinding(Media Media, string? Douban, string? WholeSeries = null,
+    bool VerifyEpisodes = false, bool ScopeOnly = false);
 internal sealed record WatchLink(string Imdb, int Season = 0);
 
 internal sealed class WatchIndex
@@ -101,11 +102,11 @@ internal sealed record WatchOperation(Media Media, RatingSite Site, string Id, b
     EpisodeMatch? Link = null, bool SeasonReview = false)
 {
     public string Target => Site + "/" + Id;
-    public bool ManualReview => SeasonReview || Link?.BySequence == true;
+    public bool ManualReview => SeasonReview || Link is { BySequence: true } or { ReviewEvidence: not null };
     // An approval never survives a change of target, action, score, visibility or mapping.
     public string Key => $"{Media.Key}|{Target}|{AddWatch}|{Rating}|{Private}|{Origin}|{ExpectedImdb}/{ExpectedCount}|" +
         (Link is not null ? $"{Link.Series}/{Link.Title.Season}/{Link.Title.Episode}/{Link.BySequence}|" +
-            (Link.ByPosition ? "position|" : "") :
+            (Link.ByPosition ? "position|" : Link.ReviewEvidence is not null ? "range-v1|" : "") :
             SeasonReview ? "review|" : "") +
         (Site == RatingSite.Trakt && AddWatch ? At?.ToUnixTimeSeconds() : null);
     public string? RatingOnlyKey => AddWatch && Rating.HasValue ? (this with { AddWatch = false }).Key : null;

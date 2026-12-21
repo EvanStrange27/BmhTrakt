@@ -31,7 +31,7 @@ MCP 工具名在命令前加 `bmhtrakt_`，单词之间用下划线。例如 `ra
 | `watch list --filter pending` | 读取本机预览。支持 `all`、`pending`、`review`、`match`、`failed`、`deferred`、`excluded`、`done` 和分页参数。 |
 | `watch plan --target imdb --scope queued` | 从本地生成单个目标平台的计划，返回操作数、待补评分数、待补已看数和计划摘要。 |
 | `watch apply --target imdb --scope queued --mode live --plan <摘要>` | 实际提交指定计划。只在用户授权后执行，保留目标已有评分。 |
-| `watch candidates` / `watch confirm --plan <摘要>` | 分页核对有完整 Trakt 观看证据的季度对应关系，确认后仅保存本地匹配。 |
+| `watch candidates` / `watch confirm --plan <摘要>` | 分页核对季度匹配依据及影响，确认后仅保存本地匹配。 |
 | `watch login --target imdb` | 打开登录窗口，由用户完成登录。 |
 | `watch list --source douban --kind movie --filter pending` | 筛选豆瓣已看但尚未补齐的电影。`source` 可选 `douban`、`trakt`、`imdb` 或 `all`，`kind` 可选 `movie`、`episode`、`season`、`unknown` 或 `all`。 |
 | `ratings list` | 读取最近七天的待评分项目及各平台已确认的分数和分制。 |
@@ -56,10 +56,11 @@ MCP 工具名在命令前加 `bmhtrakt_`，单词之间用下划线。例如 `ra
 
 ## 从本地队列同步
 
-1. 从 1.6.0 起，使用 `bmhtrakt_watch_plan` 选择单个 `target`（imdb、douban 或 trakt）和 `scope`。`queued` 仅含已确认但尚未完成的操作，`pending` 仅含尚未确认的直接匹配，`review` 仅含待确认的跨季操作。可传入 `key` 限定一行。先核对 `watch_list` 的目标编号、评分、来源和匹配说明。
+1. 从 1.6.0 起，使用 `bmhtrakt_watch_plan` 选择单个 `target`（imdb、douban 或 trakt）和 `scope`。`queued` 仅含已确认但尚未完成的操作，`pending` 仅含尚未确认的直接匹配，`review` 仅含需核对的单集或季度操作。可传入 `key` 限定一行。先核对 `watch_list` 的目标编号、评分、来源和匹配说明。
 2. 只有用户授权实际同步并确认相应匹配后，才可用相同参数加 `mode=live` 和返回的 `plan` 调用 `bmhtrakt_watch_apply`。账号、目标或计划变化后须重新核对。手动同步不会刷新来源列表，如需获取最新标记请先单独扫描。IMDb 的纯已看操作可按最多 10 条一组核对和补写，分组不受支持时逐条核对。
 3. `started` 表示后台已启动。通过 `watch_status` 等待 `busy=false`，区分实际错误 `failed` 与后续未尝试的 `deferred`。`scanWarning` 来自上次扫描。短暂网络故障先退避再核验。若仍中断，等服务恢复后对同一目标重新生成 `queued` 计划。遇到登录失效时可按用户要求用 `bmhtrakt_watch_login` 打开对应窗口。
 4. `bmhtrakt_watch_candidates` 的 `summary.plan` 覆盖全部分页。核对每一页后才可用 `bmhtrakt_watch_confirm` 保存有授权的季度对应关系。两个命令也支持同一 `key` 以单独确认。优先处理原队列，避免修改匹配后旧操作失效。仅从已看整剧推断单集或复制整剧评分均不适用。
+5. 从 1.6.1 起，豆瓣已看季度如果首集 IMDb 编号、首播年、集数和完整正片目录都通过核验，可在确认匹配后分别审阅两端的缺集操作。没有集数的豆瓣候选只可用于已有完整双端观看记录的单季剧评分关联。确认前先核对每项 `evidence`，写入后再查看是否生成了新的季度评分操作。
 
 ## 更新和重启
 

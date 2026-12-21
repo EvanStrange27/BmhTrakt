@@ -37,7 +37,7 @@ internal sealed record Command(string Name, string Description, bool ReadOnly, b
     private static readonly Argument Version = new("version", "目标稳定版 X.Y.Z，取自 update check");
     private static readonly Argument Digest = new("sha256", "可选的完整更新包 SHA-256，必须与发布清单一致", false);
     private static readonly Argument Target = new("target", "唯一目标平台", Choices: ["imdb", "trakt", "douban"]);
-    private static readonly Argument Scope = new("scope", "queued 已确认的剩余队列，pending 新的直接匹配，review 新的跨季匹配（须人工核验）",
+    private static readonly Argument Scope = new("scope", "queued 已确认的剩余队列，pending 新的直接匹配，review 待核对的季度或单集匹配",
         Choices: ["queued", "pending", "review"]);
     private static readonly Argument Row = new("key", "仅此行或候选的完整 key，省略时包括所选范围全部项目", false);
     private static readonly Argument Plan = new("plan", "已核对且获用户授权的本地操作计划 SHA-256，计划变化时拒绝执行");

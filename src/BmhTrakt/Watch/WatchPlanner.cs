@@ -58,10 +58,10 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
                 episodeLinks[key] = link;
             }
         }
-        foreach (var (ep, title, series) in WatchExtraEpisodes.Match(snapshot, catalog, journal, media))
+        foreach (var (ep, title, series, evidence) in WatchExtraEpisodes.Match(snapshot, catalog, journal, media))
         {
             media[ep.Key] = ep with { Imdb = title.Id };
-            episodeLinks[ep.Key] = new(series, title, true) { ByPosition = true };
+            episodeLinks[ep.Key] = new(series, title, true) { ByPosition = evidence is null, ReviewEvidence = evidence };
         }
         // If a service reuses an ID, do not let a single watch fan out to both works.
         foreach (var group in media.Values.Where(m => m.Imdb is not null && m.Kind != Kind.Season)
@@ -127,7 +127,8 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
             var m = group.Season;
             var db = douban.GetValueOrDefault(m.Key);
             var d = db is null ? null : snapshot.Douban.GetValueOrDefault(db);
-            var whole = catalog.Confirmed.GetValueOrDefault(m.Key)?.WholeSeries;
+            var binding = catalog.Confirmed.GetValueOrDefault(m.Key);
+            var whole = binding?.WholeSeries;
             var markedSeries = whole is not null && whole == show.Imdb &&
                 snapshot.Imdb.GetValueOrDefault(whole)?.Kind == "series" ? snapshot.Imdb[whole] : null;
             var eps = group.Episodes.Select(e => media[e.Key]).ToArray();
@@ -144,24 +145,43 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
             if (markedSeries is not null) watch.Add("I:" + markedSeries.Id);
             var excluded = journal.Excluded.Contains(m.Key) || db is not null && journal.Excluded.Contains("D:" + db) ||
                 markedSeries is not null && journal.Excluded.Contains("I:" + markedSeries.Id);
-            if (complete && !excluded && (d is not null || markedSeries is not null))
-                foreach (var ep in eps) source[ep.Key] = m.Key;
+            var expand = complete && !excluded && binding?.ScopeOnly != true && (d is not null || markedSeries is not null);
+            if (expand && binding?.VerifyEpisodes == true)
+            {
+                // Only reuse the confirmed premiere match while the full set
+                // of direct episode IDs remains intact in the local catalogue.
+                var first = group.Episodes.Single(ep => ep.Episode == 1);
+                expand = d is not null && show.Imdb is not null &&
+                    catalog.Details.GetValueOrDefault(d.Id) is { Kind: "series" } detail &&
+                    detail.Other == first.Imdb && detail.Count == group.Count &&
+                    detail.Year == first.Aired!.Value.UtcDateTime.Year &&
+                    group.Episodes.All(ep => RatingSites.ImdbTitle(ep.Imdb) is not null && media[ep.Key].Imdb == ep.Imdb);
+                if (expand)
+                    foreach (var ep in eps)
+                        episodeLinks[ep.Key] = new(show.Imdb!, new(ep.Imdb!, ep.Season, ep.Episode,
+                            DateOnly.FromDateTime(ep.Aired!.Value.UtcDateTime)), false)
+                            { ReviewEvidence = "豆瓣首集编号、年份与全季集数一致，逐集核验目标编号" };
+            }
+            if (expand) foreach (var ep in eps) source[ep.Key] = m.Key;
             var times = eps.SelectMany(ep => new[] { snapshot.Trakt.GetValueOrDefault(ep.Key)?.At, Imdb(ep)?.At });
             var at = d?.At ?? markedSeries?.At ?? times.Max();
             var tasks = new List<WatchOperation>();
             var tr = TraktScore(m);
             var rating = SharedRating(tr, null, d?.Rating);
             var origin = $"{db}/{whole}/{m.ShowId}/{m.Season}/{group.Count}";
-            if (complete && db is not null)
+            if (complete && db is not null && (binding?.VerifyEpisodes != true || expand))
             {
                 bool review = !t && i && markedSeries is null && eps.Any(ep => episodeLinks.GetValueOrDefault(ep.Key)?.BySequence == true);
                 var expected = catalog.Details.GetValueOrDefault(db)?.Other ?? show.Imdb;
-                Add(tasks, m, RatingSite.Douban, db, d is null, at, d?.Rating, rating, origin, expected, group.Count, review);
+                if (d is not null || binding?.ScopeOnly != true)
+                    Add(tasks, m, RatingSite.Douban, db, d is null, at, d?.Rating, rating, origin, expected, group.Count, review);
                 if (t && tr is null) Add(tasks, m, RatingSite.Trakt, m.Key, false, at, tr, rating, origin);
             }
-            var reason = !complete ? "未确认全季正片已播完，暂不展开" : db is null ? "待匹配豆瓣季度" : null;
+            var reason = !complete ? "未确认全季正片已播完，暂不展开" : db is null ? "待匹配豆瓣季度" :
+                !excluded && binding?.VerifyEpisodes == true && !expand ? "首集或全季编号已变化，请重新核对" : null;
             var scope = $"{group.Count} 集" + (markedSeries is null ? "" : " · 已确认 IMDb 整剧范围") +
-                (complete && !excluded && (d is not null || markedSeries is not null) && (!t || !i) ? " · 缺集列在单集行" : "");
+                (expand && (!t || !i) ? " · 缺集列在单集行" : "") +
+                (binding?.ScopeOnly == true ? " · 仅核对季度评分" : "");
             Publish(new(m.Key, m.Label, m, show.Imdb, db, t, i, d is not null, at, reason, tasks,
                 watch.ToArray(), excluded, null, scope, tr, null, d?.Rating));
         }
@@ -239,9 +259,11 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
         // (or no) external ID. Still check its kind before submitting.
         if (site == RatingSite.Douban && catalog.Confirmed.GetValueOrDefault(m.Key)?.Douban == id)
             expected = null;
+        var link = episodeLinks.GetValueOrDefault(m.Key);
+        if (site == RatingSite.Trakt && source.ContainsKey(m.Key) && rating is null && link?.ReviewEvidence is null)
+            link = null;
         tasks.Add(new(m, site, id, missing, at, rating, site == RatingSite.Douban && journal.Options.Private,
-            origin, expected, count, site == RatingSite.Trakt && source.ContainsKey(m.Key) && rating is null ?
-                null : episodeLinks.GetValueOrDefault(m.Key), seasonReview));
+            origin, expected, count, link, seasonReview));
     }
 
     private void Publish(WatchRow row)

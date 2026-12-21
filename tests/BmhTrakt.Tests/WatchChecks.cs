@@ -76,6 +76,7 @@ internal static class WatchChecks
         await Engine(check);
         await Destinations(check);
         WatchCandidateChecks.Run(check);
+        WatchDoubanCandidateChecks.Run(check);
         await Login(check);
         await Restart(check);
         await CatalogOnly(check);

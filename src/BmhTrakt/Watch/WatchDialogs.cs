@@ -42,11 +42,11 @@ internal sealed partial class WatchWindow
         body.Children.Add(ui.Label("核对目标账号后逐项检查，跳过已看标记，保留已有评分。写入后会回读确认。", 13, true));
         var switches = new Dictionary<RatingSite, CheckBox>();
         var reviewCount = operations.Count(t => t.ManualReview);
-        var includeReview = Option($"包含 {reviewCount} 项按连续首播日推断的跨季对应", false);
+        var includeReview = Option($"包含 {reviewCount} 项需核对的季度或单集匹配", false);
         if (reviewCount > 0)
         {
             body.Children.Add(includeReview);
-            body.Children.Add(ui.Label("两端分季、集数或集号不完全相同。请在「需确认」中核对 IMDb 季集号，确认后才勾选。", 13, true));
+            body.Children.Add(ui.Label("请先在「需确认」中核对每项的匹配依据和目标季集号，再勾选。", 13, true));
         }
         foreach (var group in operations.GroupBy(t => t.Site))
         {

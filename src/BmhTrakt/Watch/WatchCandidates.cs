@@ -6,9 +6,8 @@ namespace BmhTrakt;
 
 internal sealed record WatchCandidate(string Key, WatchBinding Link, string Evidence);
 
-// These proposals only attach scopes to a season already watched independently
-// on Trakt. A series mark alone proves neither which episodes were watched nor
-// how a user would rate an individual season.
+// A series mark alone proves neither which episodes were watched nor how
+// a user would rate an individual season.
 internal static class WatchCandidates
 {
     public static WatchCandidate[] Build(WatchView view)
@@ -88,8 +87,10 @@ internal static class WatchCandidates
                         subject = candidate;
                 }
                 if (!addScope && subject is null) continue;
-                var link = new WatchBinding(current?.Media ?? m, subject?.Id ?? row.DoubanId,
-                    addScope ? series : current?.WholeSeries);
+                var link = (current ?? new WatchBinding(m, null)) with
+                {
+                    Douban = subject?.Id ?? row.DoubanId, WholeSeries = addScope ? series : current?.WholeSeries
+                };
                 var evidence = $"Trakt 第 {m.Season} 季 {group.Count} 集均已看，所属剧集 {series}" +
                     (addScope ? " · IMDb 整剧已看，仅确认本季范围" : "") +
                     (subject is null ? "" : $" · 豆瓣 {subject.Id} 的" +
@@ -98,6 +99,7 @@ internal static class WatchCandidates
                 result.Add(new(m.Key, link, evidence));
             }
         }
+        WatchDoubanCandidates.Add(view, result, WatchIndex.Instance);
         return result.OrderBy(c => c.Key, StringComparer.Ordinal).ToArray();
     }
 }
