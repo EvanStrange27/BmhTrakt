@@ -49,6 +49,9 @@ internal static class AgentChecks
             Run("watch_list", new { filter = "pending" }).Data!.Value.GetProperty("items").GetArrayLength() == 0 &&
             !JsonSerializer.Serialize(cross).Contains("hidden-"), "watch MCP starts idle and reveals no account details");
         check(Call("watch_scan", new { resolve = false }).Validate() is null &&
+            !cross.Data!.Value.GetProperty("canRestore").GetBoolean() &&
+            Run("watch_restore").Code == "no_preview" &&
+            Run("watch_restore", new { owner = "untrusted" }).Code == "invalid_arguments" &&
             Call("watch_list", new { filter = "review" }).Validate() is null &&
             Run("watch_episodes").Code == "no_preview" &&
             Call("open", new { view = "watch" }).Validate() is null &&

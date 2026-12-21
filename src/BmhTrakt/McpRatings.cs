@@ -27,7 +27,7 @@ internal sealed class McpRatings(RatingSite site, McpClient client)
     private static readonly string[] ImdbTools = ["auth_status", "search_titles", "get_my_rating", "set_my_rating"];
     private static readonly string[] DoubanTools = ["douban_query", "douban_records", "douban_record_get", "douban_record_edit"];
 
-    public async Task<ServiceCheck> AccountAsync(CancellationToken stop)
+    public async Task<ServiceCheck> AccountAsync(CancellationToken stop, bool identityVerified = false)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
@@ -36,6 +36,10 @@ internal sealed class McpRatings(RatingSite site, McpClient client)
             var tools = await client.ListToolsAsync(cancellationToken: timeout.Token);
             if (!(site == RatingSite.Imdb ? ImdbTools : DoubanTools).All(name => tools.Any(tool => tool.Name == name)))
                 throw new InvalidOperationException("MCP 服务的工具不完整，请检查安装版本。");
+            // A restored preview already verified this login. Do not fetch a
+            // collection page or a title rating just to check the same ID twice.
+            if (identityVerified)
+                return new("MCP 已连接", site == RatingSite.Imdb ? "IMDb 已登录" : "豆瓣已登录", DateTimeOffset.Now);
             if (site == RatingSite.Imdb)
             {
                 var result = await CallAsync("auth_status", new(), timeout.Token);

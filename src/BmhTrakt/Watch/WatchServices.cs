@@ -100,6 +100,16 @@ internal sealed class WatchService(RatingSite site) : IDisposable
         finally { nextRead = Environment.TickCount64 + (site == RatingSite.Douban ? 1050 : 350); }
     }
 
+    private sealed record Identity(string Owner);
+
+    public async Task<string> OwnerAsync(CancellationToken stop)
+    {
+        var result = await Request<Identity>(new { op = "identity" }, stop);
+        if (result?.Owner is not { Length: 64 } owner || !owner.All(char.IsAsciiHexDigitLower))
+            throw new WatchFailure(site.Name() + " 未返回有效的账号标识。");
+        return owner;
+    }
+
     internal async Task<WatchList> ReadHistoryAsync(WatchList? previous, Action<string> progress, CancellationToken stop)
     {
         return await CollectAsync(site, previous, async (cursor, account) =>

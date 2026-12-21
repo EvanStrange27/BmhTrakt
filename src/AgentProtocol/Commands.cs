@@ -47,6 +47,7 @@ internal sealed record Command(string Name, string Description, bool ReadOnly, b
         new("services", "读取三个服务上次的连接及登录状态，不返回凭据", true, false),
         new("services_check", "立即检查 Trakt、IMDb 和豆瓣连接及登录状态，不打开登录窗口", false, true),
         new("watch_status", "查看跨平台同步的进度、三端计数和差异摘要，不返回片名或账号", true, false),
+        new("watch_restore", "核对三个账号并恢复匹配的本地预览，不重新扫描历史或提交标记", false, true),
         new("watch_scan", "开始三端观看历史只读预览，后台完成，不提交已看和评分。用 watch status 查看进度", false, true,
             new Argument("resolve", "是否联网补全条目匹配，默认是", false, "boolean")),
         new("watch_episodes", "用已有预览补查 IMDb 单集编号，只查询 IMDb 目录，不访问豆瓣或提交标记", false, true),

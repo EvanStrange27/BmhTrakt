@@ -42,10 +42,11 @@ async function detail(auth, id) {
 
 let session;
 async function handle(req) {
-    if (!session || req.op === 'write') session = await ensureAuth();
+    if (!session || req.op === 'write' || req.op === 'identity') session = await ensureAuth();
     const auth = session;
     requireValue(auth.accountId, 'login');
     const owner = createHash('sha256').update(String(auth.accountId)).digest('hex');
+    if (req.op === 'identity') return {owner};
     const initial = req.op === 'history' && req.cursor == null && req.owner == null;
     requireValue(initial || req.owner === owner, 'account');
     if (req.op === 'history') {

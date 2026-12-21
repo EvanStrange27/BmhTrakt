@@ -157,8 +157,14 @@ internal sealed partial class TrayApp
                 row.Children.Add(traktLoginButton);
                 row.Children.Add(ui.Button("断开授权", async (_, _) =>
                 {
-                    await watch.DetachAsync();
-                    await runner.AccountOperationAsync(() => { trakt.Disconnect(); return Task.FromResult(true); }, exit.Token);
+                    if (authorizing || mcpSignIns.Count != 0) return;
+                    authorizing = true;
+                    try
+                    {
+                        await watch.DetachAsync();
+                        await runner.AccountOperationAsync(() => { trakt.Disconnect(); return Task.FromResult(true); }, exit.Token);
+                    }
+                    finally { authorizing = false; }
                     await CheckServicesAsync();
                 }));
                 row.Children.Add(ui.Button("创建应用", (_, _) => TraktClient.OpenBrowser("https://developer.trakt.tv/docs/create-an-app")));
@@ -260,17 +266,19 @@ internal sealed partial class TrayApp
 
     private async Task SignInAsync(string id)
     {
-        if (authorizing) return;
+        if (authorizing || mcpSignIns.Count != 0) return;
         authorizing = true;
         try
         {
-            await watch.DetachAsync();
             SaveClient(id);
-            if (serviceLabels.TryGetValue("Trakt", out var label)) label.Text = "请在浏览器中完成授权。";
-            var account = await runner.AccountOperationAsync(() => trakt.AuthorizeAsync(exit.Token), exit.Token);
-            SaveService("Trakt", new("可达", "已授权 · " + account, DateTimeOffset.Now));
-            if (runner.Live && store.GetJson<SyncIncident>("notice_incident:trakt")?.Problem == SyncHealth.AuthorizationRequired)
-                ObserveIncident("trakt", SyncHealth.Healthy);
+            await watch.SignInAsync(RatingSite.Trakt, async () =>
+            {
+                if (serviceLabels.TryGetValue("Trakt", out var label)) label.Text = "请在浏览器中完成授权。";
+                var account = await runner.AccountOperationAsync(() => trakt.AuthorizeAsync(exit.Token), exit.Token);
+                SaveService("Trakt", new("可达", "已授权 · " + account, DateTimeOffset.Now));
+                if (runner.Live && store.GetJson<SyncIncident>("notice_incident:trakt")?.Problem == SyncHealth.AuthorizationRequired)
+                    ObserveIncident("trakt", SyncHealth.Healthy);
+            });
         }
         catch (Exception error) when (!exit.IsCancellationRequested)
         {
@@ -337,26 +345,34 @@ internal sealed partial class TrayApp
 
     private async Task CheckMcpServiceAsync(RatingSite site, bool interactive)
     {
-        if (mcpSignIns.Contains(site)) return;
+        if (mcpSignIns.Contains(site) || interactive && (authorizing || mcpSignIns.Count != 0)) return;
         if (interactive) mcpSignIns.Add(site);
         var gate = McpGate(site);
-        bool entered = false;
         if (serviceLabels.TryGetValue(site.Name(), out var label))
             label.Text = interactive ? "正在打开独立浏览器登录…" : "正在检查 MCP 账号…";
-        try
+        async Task LoginAsync()
         {
             await gate.WaitAsync(exit.Token);
-            entered = true;
-            if (interactive)
+            try
             {
-                await watch.DetachAsync();
                 bool imported = await McpProcess.SignInAsync(site, () => MessageBox.Show(
                     "在独立的 Edge 窗口登录 IMDb。登录成功后返回此处导入会话。",
                     "IMDb 登录", MessageBoxButton.OKCancel, MessageBoxImage.Information) == MessageBoxResult.OK, exit.Token);
                 if (imported && site == RatingSite.Imdb) WakeImdbChecks();
             }
-            await using var process = await McpProcess.OpenAsync(site, exit.Token);
-            SaveService(site.Name(), await new McpRatings(site, process.Client).AccountAsync(exit.Token));
+            finally { gate.Release(); }
+        }
+        try
+        {
+            if (interactive) await watch.SignInAsync(site, LoginAsync);
+            bool verified = interactive && watch.View is not null;
+            await gate.WaitAsync(exit.Token);
+            try
+            {
+                await using var process = await McpProcess.OpenAsync(site, exit.Token);
+                SaveService(site.Name(), await new McpRatings(site, process.Client).AccountAsync(exit.Token, verified));
+            }
+            finally { gate.Release(); }
         }
         catch (Exception error) when (!exit.IsCancellationRequested)
         {
@@ -365,7 +381,6 @@ internal sealed partial class TrayApp
         catch (OperationCanceledException) when (exit.IsCancellationRequested) { }
         finally
         {
-            if (entered) gate.Release();
             if (interactive) mcpSignIns.Remove(site);
         }
     }

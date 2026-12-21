@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using BmhTrakt;
 
 internal static class WatchUiChecks
@@ -23,7 +24,8 @@ internal static class WatchUiChecks
             var trakt = new TraktClient(store, new HttpClient());
             var runner = new SyncRunner(store, new RecentReader(() => null), trakt) { Live = true };
             var gate = new SemaphoreSlim(1, 1);
-            WatchController Create() => new(store, runner, trakt, _ => gate, default);
+            var session = new WatchChecks.Session { StopReading = true };
+            WatchController Create() => new(store, runner, trakt, _ => gate, default, _ => session);
             store.SetAccount(WatchChecks.Accounts.Trakt);
             var empty = new WatchWindow(Create(), () => { });
             Render(empty, 1000, 680, folder, "empty");
@@ -77,6 +79,17 @@ internal static class WatchUiChecks
             check(table.Items.Count == 1 && ((WatchLine)table.Items[0]).Row.Douban &&
                 Find<Button>(content).Any(b => Equals(b.Content, "同步筛选结果") && b.IsEnabled),
                 "source filter limits preview and bulk action to the selected library");
+            table.SelectedIndex = 0;
+            var selected = table.SelectedItem;
+            WaitOnUi(() => controller.SignInAsync(RatingSite.Douban, () =>
+            {
+                check(Find<DockPanel>(content).First().Visibility == Visibility.Hidden && controller.View is null,
+                    "login hides the prior preview while credentials may be changing");
+                return Task.CompletedTask;
+            }));
+            check(ReferenceEquals(selected, table.SelectedItem) && table.Items.Count == 1 &&
+                Find<DockPanel>(content).First().Visibility == Visibility.Visible,
+                "same-account login preserves the selected row and source filter");
             dbFilter.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             check(table.Items.Count == 1207, "the same source button clears its filter");
             table.SelectedIndex = 0;
@@ -96,9 +109,37 @@ internal static class WatchUiChecks
             var manual = Find<Button>(root).Single(button => Equals(button.Content, "需确认 3"));
             manual.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             check(Find<DataGrid>(root).Single().Items.Count==3, "the review tab isolates inferred episode links");
+            session.IdentityError = new WatchFailure("豆瓣 · 访问受限，请稍后再试或完成登录验证。");
+            WaitOnUi(() => controller.SignInAsync(RatingSite.Douban, () => Task.CompletedTask));
+            Render(small, 822, 525, folder, "restore");
+            var restore = Find<Button>(root).Single(b => Equals(b.Content, "恢复上次预览"));
+            check(restore.Visibility == Visibility.Visible && Find<DataGrid>(root).Single().Items.Count == 0 &&
+                Find<TextBlock>(root).Count(text => text.Text == "待核验") == 3 &&
+                Find<Button>(root).Any(b => Equals(b.Content, "同步选中") && !b.IsEnabled),
+                "verification failure offers a safe retry and never exposes unverified items");
+            session.IdentityError = null;
+            WaitOnUi(() =>
+            {
+                restore.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                return controller.WaitAsync();
+            });
+            check(restore.Visibility == Visibility.Collapsed && Find<DataGrid>(root).Single().Items.Count == 1207 &&
+                controller.View!.Snapshot.At == snapshot.At && session.HistoryReads == 0 && session.Writes.Count == 0,
+                "the restore button recovers a saved preview without reading or writing history");
+            Render(small, 822, 525, folder, "restored");
             small.Close();
         }
         finally { dir.Delete(true); }
+    }
+
+    private static void WaitOnUi(Func<Task> action)
+    {
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        var frame = new DispatcherFrame();
+        var task = dispatcher.InvokeAsync(action).Task.Unwrap();
+        _ = task.ContinueWith(_ => dispatcher.BeginInvoke(() => frame.Continue = false), TaskScheduler.Default);
+        Dispatcher.PushFrame(frame);
+        task.GetAwaiter().GetResult();
     }
 
     private static void Render(Window window, int width, int height, string? folder, string name)

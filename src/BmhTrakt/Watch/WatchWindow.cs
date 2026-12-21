@@ -39,9 +39,11 @@ internal sealed partial class WatchWindow : Window
     private WatchRow[] visible = [];
     private readonly TextBox search;
     private readonly DataGrid table;
-    private readonly TextBlock message, empty, detail, footer;
+    private readonly DockPanel layout;
+    private readonly TextBlock message, empty, detail, footer, signingIn;
     private readonly ProgressBar progress;
-    private readonly Button scan, apply, pause, match, exclude, options, retry, selected, episodes;
+    private readonly Button scan, apply, pause, match, exclude, options, retry, selected, episodes, restore, type;
+    private WatchView? displayed;
     private string filter = "all";
 
     public WatchWindow(WatchController controller, Action openSettings)
@@ -58,8 +60,11 @@ internal sealed partial class WatchWindow : Window
         FontSize = 14;
         Background = ui.Canvas;
         Foreground = ui.Text;
-        var layout = new DockPanel { Margin = new Thickness(24, 18, 24, 16) };
-        Content = layout;
+        layout = new DockPanel { Margin = new Thickness(24, 18, 24, 16) };
+        signingIn = ui.Label("", 16, muted: true);
+        signingIn.HorizontalAlignment = HorizontalAlignment.Center;
+        signingIn.VerticalAlignment = VerticalAlignment.Center;
+        Content = new Grid { Children = { layout, signingIn } };
         var top = new StackPanel();
         DockPanel.SetDock(top, Dock.Top);
         layout.Children.Add(top);
@@ -73,7 +78,7 @@ internal sealed partial class WatchWindow : Window
         options = ui.Button("同步设置", (_, _) => Options());
         pause = ui.Button("暂停", (_, _) => sync.Cancel());
         apply = ui.Button("同步全部待处理", (_, _) => Review(visible), true);
-        var type = ui.Button("全部类型 ▾");
+        type = ui.Button("全部类型 ▾");
         var menu = new ContextMenu { PlacementTarget = type, Placement = PlacementMode.Bottom };
         foreach (var (key, name) in new[] { ("all", "全部类型"), ("movie", "电影"), ("episode", "单集"),
                      ("season", "季度"), ("unknown", "未分类") })
@@ -192,11 +197,16 @@ internal sealed partial class WatchWindow : Window
         var middle = new Grid();
         middle.Children.Add(table);
         empty = ui.Label("", 15, muted: true);
-        empty.VerticalAlignment = VerticalAlignment.Center;
-        empty.HorizontalAlignment = HorizontalAlignment.Center;
         empty.TextAlignment = TextAlignment.Center;
         empty.IsHitTestVisible = false;
-        middle.Children.Add(empty);
+        restore = ui.Button("恢复上次预览", (_, _) => sync.Restore(), true);
+        restore.Margin = new Thickness(0, 14, 0, 0);
+        restore.HorizontalAlignment = HorizontalAlignment.Center;
+        middle.Children.Add(new StackPanel
+        {
+            VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
+            Children = { empty, restore }
+        });
         layout.Children.Add(middle);
         table.SelectionChanged += (_, _) => SelectionChanged();
         table.MouseDoubleClick += (_, e) =>
@@ -283,22 +293,42 @@ internal sealed partial class WatchWindow : Window
 
     private void Refresh()
     {
+        signingIn.Visibility = sync.SigningIn ? Visibility.Visible : Visibility.Collapsed;
+        if (sync.SigningIn)
+        {
+            layout.Visibility = Visibility.Hidden;
+            signingIn.Text = sync.Message;
+            return;
+        }
         var v = sync.View;
+        bool resumed = layout.Visibility == Visibility.Hidden && displayed is not null && ReferenceEquals(displayed, v);
+        layout.Visibility = Visibility.Visible;
+        if (displayed is not null && displayed.Snapshot.Accounts != v?.Snapshot.Accounts)
+        {
+            search.Clear();
+            filter = sourceFilter = kindFilter = "all";
+            type.Content = "全部类型 ▾";
+        }
+        displayed = v;
+        bool recover = v is null && sync.CanRestore;
         totals["Trakt"].Text = Count(v?.Snapshot.Trakt.Count);
         totals["豆瓣"].Text = Count(v?.Snapshot.Douban.Count);
         totals["IMDb"].Text = Count(v?.Snapshot.Imdb.Count);
-        static string Count(int? count) => count.HasValue ? $"{count:N0} 条" : "未扫描";
+        string Count(int? count) => count.HasValue ? $"{count:N0} 条" :
+            sync.Restoring ? "核验中" : recover ? "待核验" : "未扫描";
         scan.Visibility = sync.Busy ? Visibility.Collapsed : Visibility.Visible;
         pause.Visibility = sync.Busy ? Visibility.Visible : Visibility.Collapsed;
         apply.Visibility = v is null ? Visibility.Collapsed : Visibility.Visible;
-        scan.Background = v is null ? ui.Accent : ui.Surface;
-        scan.Foreground = v is null ? Brushes.White : ui.Text;
+        restore.Visibility = recover ? Visibility.Visible : Visibility.Collapsed;
+        scan.Background = v is null && !recover ? ui.Accent : ui.Surface;
+        scan.Foreground = v is null && !recover ? Brushes.White : ui.Text;
         options.IsEnabled = v is not null && !sync.Busy;
         episodes.IsEnabled = v is not null && !sync.Busy;
         episodes.Visibility = v is null ? Visibility.Collapsed : Visibility.Visible;
         retry.IsEnabled = !sync.Busy && sync.Live && v is not null && v.Journal.Approved.Count > 0;
         progress.IsIndeterminate = sync.Busy;
-        footer.Text = v is null ? "先登录三个账号，再扫描观看记录。首次扫描只生成预览。" :
+        footer.Text = recover || sync.Restoring ? "恢复只核对登录账号，不重新读取观看历史。" :
+            v is null ? "先登录三个账号，再扫描观看记录。首次扫描只生成预览。" :
             $"上次读取 {v.Snapshot.At.ToLocalTime():MM-dd HH:mm}    ·    " +
             (v.Journal.Paused && v.Journal.Options.Automatic ? "自动同步已暂停" : v.Journal.Options.Automatic
                 ? $"自动同步每 {v.Journal.Options.Minutes} 分钟" : "自动同步已关闭") +
@@ -306,7 +336,14 @@ internal sealed partial class WatchWindow : Window
             (v.Journal.Options.Private ? "    ·    豆瓣新增仅自己可见" : "    ·    豆瓣新增可公开") +
             (!sync.Live ? "    ·    预览模式" : "");
         ShowProgress();
-        Filter();
+        // The saved observation did not change during login. Keep the current
+        // selection, sort order, search and scroll position on the same profile.
+        if (!resumed) Filter();
+        else
+        {
+            apply.IsEnabled = sync.Live && !sync.Busy && visible.Any(row => row.Pending);
+            SelectionChanged();
+        }
     }
 
     private void ShowProgress()
@@ -345,6 +382,8 @@ internal sealed partial class WatchWindow : Window
         table.ItemsSource = lines;
         empty.Visibility = lines.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         empty.Text = sync.View is not null ? "没有符合条件的记录" :
+            sync.Restoring ? "正在核对登录账号…" :
+            sync.CanRestore ? "本机保留了之前的预览\n核对账号后即可继续查看" :
             sync.Busy ? "正在读取三个平台的观看记录…" :
             "从豆瓣、Trakt 和 IMDb 汇总已看记录\n\n点击右上角「扫描全部记录」查看差异";
         SelectionChanged();

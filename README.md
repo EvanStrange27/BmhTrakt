@@ -43,7 +43,11 @@ Trakt receives the source timestamp where available. Date-only Douban entries us
 
 The app compares the parent IMDb ID, season and episode numbers, episode count and unique air dates. Alternative numbering requires at least three consecutively aligned episodes with no conflicting IDs. See **需确认** for the proposed IMDb positions. These proposals are unchecked by default even when syncing the entire backlog. They require a separate confirmation before use.
 
-SQLite stores the local preview, mappings, exclusions, queue and last 500 log entries per account combination. Scan again after changing accounts. **同步设置 → 清除跨平台缓存** clears that combination's data and preferences. The IMDb and Douban adapters use the installed open-source clients and website interfaces. Expired sessions, rate limits or website changes may interrupt a scan. An incomplete history leaves the previous preview intact. An interruption during optional ID lookup holds that site's deliveries for the round. See [third-party notices](THIRD_PARTY_NOTICES.md) for the offline index and adapter dependencies.
+SQLite stores the local preview, mappings, exclusions, queue and last 500 log entries per account combination. Signing back into the same account restores the preview after verification. If a previous version lost the preview after sign-in, open **跨平台同步** after upgrading. If verification fails, retry with **恢复上次预览** when the connection recovers. Restoration keeps the original scan time and does not read the history lists or submit watches or ratings.
+
+Only a preview matching all three accounts can be restored. A new combination requires a scan. If automatic sync is paused after recovery, review it in **同步设置** before resuming. **同步设置 → 清除跨平台缓存** permanently clears the current combination's local data and preferences.
+
+The IMDb and Douban adapters use the installed open-source clients and website interfaces. Expired sessions, rate limits or website changes may interrupt a scan. An incomplete history leaves the previous preview intact. An interruption during optional ID lookup holds that site's deliveries for the round. See [third-party notices](THIRD_PARTY_NOTICES.md) for the offline index and adapter dependencies.
 
 ## What becomes watched
 

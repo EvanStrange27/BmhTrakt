@@ -21,6 +21,9 @@ class ImdbApi:
 
     def _graphql(self, query, inputs, name):
         user = {'profile': {'userId': 'viewer'}}
+        if name == 'WatchIdentity':
+            assert 'userId' in query and 'userWatchedTitles' not in query and not inputs
+            return dict(user=user)
         if name == 'WatchHistory':
             return dict(user=user, userWatchedTitles=dict(total=0, edges=[], pageInfo=dict(hasNextPage=False)))
         if name == 'SeriesEpisodes':
@@ -68,7 +71,7 @@ class AdapterTest(unittest.TestCase):
             dict(op='history', owner='old', cursor='15', limit=15),
             dict(write, owner=None), dict(write, owner='wrong'), dict(write, add=False, rating=4),
             reads, write, write, dict(write, rating=4, add=False), dict(write, rating=1),
-            reads, dict(write, id='../../../invalid')
+            reads, dict(write, id='../../../invalid'), dict(op='identity')
         ]
         result = subprocess.run(command, input=''.join(json.dumps(msg) + '\n' for msg in calls),
                                 text=True, capture_output=True, check=True, timeout=15)
@@ -82,6 +85,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(rows[6], rows[7])
         self.assertEqual([r['data']['rating'] for r in rows[8:11]], [4] * 3)
         self.assertIn('error', rows[11])
+        self.assertEqual(rows[12], {'data': {'owner': OWNER}})
         for secret_field in ('tags', 'comment', 'cookies'):
             self.assertNotIn('"' + secret_field + '"', result.stdout)
         return rows

@@ -21,6 +21,7 @@ internal sealed partial class TrayApp
         {
             watchWindow = new WatchWindow(watch, () => ShowPanel(true));
             watchWindow.Closed += (_, _) => watchWindow = null;
+            if (trakt.IsAuthorized && !authorizing && mcpSignIns.Count == 0) watch.Restore();
         }
         if (watchWindow.WindowState == WindowState.Minimized) watchWindow.WindowState = WindowState.Normal;
         watchWindow.Show();
@@ -59,20 +60,24 @@ internal sealed class WatchController
     private Task running = Task.CompletedTask;
     private WatchView? view;
     private bool loaded;
+    private bool noMatch;
     private DateTimeOffset retryAfter;
     private string? lastAttention;
 
     public WatchController(LocalStore store, SyncRunner runner, TraktClient trakt, Func<RatingSite, SemaphoreSlim> gate,
-        CancellationToken exit)
+        CancellationToken exit, Func<CancellationToken, IWatchSession>? connect = null)
     {
         this.exit = exit;
         var dispatcher = Dispatcher.CurrentDispatcher;
         dispatch = action => dispatcher.BeginInvoke(action);
         live = () => runner.Live;
-        engine = new(store, live, token => new WatchSession(store, runner, trakt, gate, Report, token));
+        engine = new(store, live, connect ?? (token => new WatchSession(store, runner, trakt, gate, Report, token)));
     }
 
-    public bool Busy => work is not null;
+    public bool SigningIn { get; private set; }
+    public bool Restoring { get; private set; }
+    public bool Busy => work is not null || SigningIn;
+    public bool CanRestore => !Busy && !noMatch && engine.Storage.CanRestore;
     public bool Writing { get; private set; }
     public bool Live => live();
     public string Message { get; private set; } = "";
@@ -85,6 +90,7 @@ internal sealed class WatchController
     {
         get
         {
+            if (SigningIn || Restoring) return null;
             if (!loaded || view is not null && engine.Storage.Profile != view.Snapshot.Accounts)
             {
                 view = engine.Storage.Load();
@@ -104,8 +110,90 @@ internal sealed class WatchController
         await WaitAsync();
         engine.Storage.Detach();
         view = null;
-        Message = "账号配置已变化，请重新扫描。";
+        noMatch = false;
+        Error = null;
+        Message = "已断开授权。本地记录已保留，重新登录后可恢复预览。";
         Changed?.Invoke();
+    }
+
+    public async Task SignInAsync(RatingSite site, Func<Task> login)
+    {
+        if (SigningIn || exit.IsCancellationRequested) return;
+        var retained = !Busy && loaded ? view : null;
+        SigningIn = true;
+        try
+        {
+            Cancel();
+            await WaitAsync();
+            if (exit.IsCancellationRequested) return;
+            var previous = engine.Storage.Suspend();
+            view = null;
+            loaded = true;
+            Error = null;
+            Message = $"正在登录{site.Name()}，本地记录已保留。";
+            Changed?.Invoke();
+            try { await login(); }
+            finally
+            {
+                // A canceled login can still leave the original session valid.
+                // The login callback releases the service gate before we verify it.
+                if (!exit.IsCancellationRequested && engine.Storage.CanRestore)
+                {
+                    running = RestoreAsync(previous, site, retained);
+                    await running;
+                }
+                else Message = "";
+            }
+        }
+        finally
+        {
+            SigningIn = false;
+            Changed?.Invoke();
+        }
+    }
+
+    public void Restore()
+    {
+        if (CanRestore && !exit.IsCancellationRequested) running = RestoreAsync(null, null, null);
+    }
+
+    private async Task RestoreAsync(WatchAccounts? previous, RatingSite? changed, WatchView? retained)
+    {
+        using var active = CancellationTokenSource.CreateLinkedTokenSource(exit);
+        work = active;
+        Restoring = true;
+        noMatch = false;
+        Message = "正在核对账号并恢复本地预览…";
+        Error = null;
+        Changed?.Invoke();
+        try
+        {
+            view = await Task.Run(() => engine.RestoreAsync(previous, changed, retained, active.Token));
+            loaded = true;
+            noMatch = view is null;
+            Message = view is null ? "当前账号组合没有保存的预览。原账号的记录已保留。" :
+                $"已恢复上次预览，共 {view.Rows.Length:N0} 行。未重新扫描或写入平台。";
+            if (view?.Journal is { Paused: true, Options.Automatic: true })
+                Message += " 自动同步已暂停，请在同步设置中确认。";
+            if (view?.Journal.CatalogWarning is { } warning) Message += " 上次扫描时，" + warning;
+        }
+        catch (OperationCanceledException) when (active.IsCancellationRequested)
+        {
+            loaded = false;
+            Message = "已停止核对。本地记录已保留，可稍后恢复预览。";
+        }
+        catch (Exception ex)
+        {
+            loaded = false;
+            Error = WatchEngine.ErrorText(ex);
+            Message = Error + " 预览仍保存在本机，可稍后重试恢复。";
+        }
+        finally
+        {
+            Restoring = false;
+            work = null;
+            if (!SigningIn) Changed?.Invoke();
+        }
     }
 
     private void Report(string message)
@@ -138,6 +226,7 @@ internal sealed class WatchController
     {
         using var active = CancellationTokenSource.CreateLinkedTokenSource(exit);
         work = active;
+        noMatch = false;
         Writing = automatic || requested is not null;
         Message = episodesOnly ? "正在用已有预览核对 IMDb 单集目录…" :
             Writing ? "写入前重新核对三个账号和观看记录…" : "开始读取观看记录…";
@@ -264,6 +353,7 @@ internal sealed class WatchController
         if (Busy) return;
         engine.Storage.Clear();
         view = null;
+        noMatch = true;
         Error = null;
         Message = "已清除当前三个账号的跨平台缓存。";
         Changed?.Invoke();
@@ -282,7 +372,8 @@ internal sealed class WatchController
         var rows = v?.Rows ?? [];
         return new
         {
-            busy = Busy, writing = Writing, message = Message, error = Error, scanned = v?.Snapshot.At,
+            busy = Busy, writing = Writing, restoring = Restoring, canRestore = CanRestore,
+            message = Message, error = Error, scanned = v?.Snapshot.At,
             warning = v?.Journal.CatalogWarning,
             fullScan = v?.Snapshot.FullAt, automatic = v?.Journal.Options.Automatic ?? false,
             paused = v?.Journal.Paused ?? false, next = v?.Journal.NextRun, ratings = v?.Journal.Options.Ratings ?? false,

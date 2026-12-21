@@ -60,7 +60,8 @@ def identity(data, req):
     user = ((data.get('user') or {}).get('profile') or {}).get('userId')
     check(user, 'login')
     owner = hashlib.sha256(user.encode('utf8')).hexdigest()
-    initial = req['op'] == 'history' and req.get('cursor') is None and req.get('owner') is None
+    initial = req['op'] == 'identity' or (
+        req['op'] == 'history' and req.get('cursor') is None and req.get('owner') is None)
     check(initial or req.get('owner') == owner, 'account')
     return owner
 
@@ -135,6 +136,9 @@ def episodes(api, req):
 
 
 def handle(api, req):
+    if req['op'] == 'identity':
+        data = api._graphql('query WatchIdentity { %s }' % OWNER, {}, 'WatchIdentity')
+        return {'owner': identity(data, req)}
     if req['op'] == 'episodes':
         return episodes(api, req)
     if req['op'] == 'history':

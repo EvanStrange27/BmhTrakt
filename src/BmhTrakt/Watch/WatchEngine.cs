@@ -9,11 +9,12 @@ using System.Threading.Tasks;
 
 namespace BmhTrakt;
 
-// Only the local settings store owns snapshots and consent. The active pointer
-// is invalidated on login; the three verified user IDs partition all other data.
+// Only the local settings store owns snapshots and consent. Never pick the most
+// recent snapshot. All three account IDs must match, even on legacy recovery.
 internal sealed class WatchStorage(LocalStore store)
 {
     private const string Active = "watch:active";
+    private const string Suspended = "watch:suspended";
     public WatchAccounts? Profile => store.GetJson<WatchAccounts>(Active) is { } p &&
         p.Trakt == store.CurrentAccount ? p : null;
     private static string Key(WatchAccounts profile, string name) => $"watch:{profile.Key}:{name}";
@@ -25,12 +26,36 @@ internal sealed class WatchStorage(LocalStore store)
     public void Save(WatchAccounts profile, WatchCatalog catalog) => store.SetJson(Key(profile, "catalog"), catalog);
     public void Save(WatchAccounts profile, WatchJournal journal) => store.SetJson(Key(profile, "journal"), journal);
     public void Save(WatchSnapshot data) => store.SetJson(Key(data.Accounts, "snapshot"), data);
-    public void Activate(WatchAccounts profile) => store.SetJson(Active, profile);
-    public void Detach() => store.Set(Active, null);
+    public bool CanRestore => Profile is null && store.HasWatchSnapshots();
+    public bool WasActive(WatchAccounts profile) => store.Get(Suspended) == profile.Key;
 
-    public WatchView? Load()
+    public void Activate(WatchAccounts profile)
     {
-        if (Profile is not { } profile || Snapshot(profile) is not { } data || data.Accounts != profile) return null;
+        store.SetJson(Active, profile);
+        store.Set(Suspended, null);
+    }
+
+    // Disable all background work before credentials can be replaced. Retain
+    // the prior key across failed verification, cancellation and app restarts.
+    public WatchAccounts? Suspend()
+    {
+        var previous = Profile;
+        if (previous is not null) store.Set(Suspended, previous.Key);
+        store.Set(Active, null);
+        return previous;
+    }
+
+    public void Detach()
+    {
+        store.Set(Active, null);
+        store.Set(Suspended, null);
+    }
+
+    public WatchView? Load() => Profile is { } profile ? Load(profile) : null;
+
+    public WatchView? Load(WatchAccounts profile)
+    {
+        if (profile.Trakt != store.CurrentAccount || Snapshot(profile) is not { } data || data.Accounts != profile) return null;
         return WatchPlanner.Build(data, Catalog(profile), Journal(profile));
     }
 
@@ -45,6 +70,38 @@ internal sealed class WatchStorage(LocalStore store)
 internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<CancellationToken, IWatchSession> connect)
 {
     public WatchStorage Storage { get; } = new(store);
+
+    public async Task<WatchView?> RestoreAsync(WatchAccounts? previous, RatingSite? changed, WatchView? retained,
+        CancellationToken stop)
+    {
+        stop.ThrowIfCancellationRequested();
+        if (!Storage.CanRestore) return Storage.Load();
+        if (previous is not null && !Storage.WasActive(previous)) previous = null;
+        using var session = connect(stop);
+        var profile = await session.IdentifyAsync(previous, changed);
+        stop.ThrowIfCancellationRequested();
+        // An idle preview stays unchanged while the login gate is held. Reuse
+        // it only after checking its owner, so the grid can retain its selection.
+        var saved = previous == profile && retained?.Snapshot.Accounts == profile ? retained : Storage.Load(profile);
+        stop.ThrowIfCancellationRequested();
+        if (profile.Trakt != store.CurrentAccount || Storage.Profile is not null)
+            throw new WatchFailure("账号已变化，请重新核对。");
+        if (saved is null)
+        {
+            Storage.Detach();
+            return null;
+        }
+        // An older version may have lost the active key, or this may be a
+        // switch to a previously used account. Keep its queue for review but
+        // require explicit consent before resuming scheduled writes.
+        if (!Storage.WasActive(profile) && saved.Journal.Options.Automatic && !saved.Journal.Paused)
+        {
+            saved.Journal.Paused = true;
+            Storage.Save(profile, saved.Journal);
+        }
+        Storage.Activate(profile);
+        return saved;
+    }
 
     internal static HashSet<string> Signals(WatchSnapshot data)
     {
@@ -224,7 +281,7 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
             throw new WatchFailure("三端账号组合已变化，未写入。请重新扫描并确认。");
         }
         var j = active == profile ? oldJournal : Storage.Journal(profile);
-        if (active != profile)
+        if (active != profile && !Storage.WasActive(profile))
         {
             j.Options = j.Options with { Automatic = false };
             j.NextRun = null;

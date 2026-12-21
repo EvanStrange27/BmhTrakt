@@ -74,6 +74,7 @@ internal static class WatchChecks
         EpisodeAlignment(check);
         await Pages(check);
         await Engine(check);
+        await Login(check);
         await Restart(check);
         await CatalogOnly(check);
         await Trakt(check);
@@ -306,6 +307,117 @@ internal static class WatchChecks
         finally { dir.Delete(true); }
     }
 
+    private static async Task Login(Action<bool, string> check)
+    {
+        var dir = Directory.CreateTempSubdirectory("watch-login-");
+        try
+        {
+            using var store = new LocalStore(Path.Combine(dir.FullName, "state.sqlite"));
+            store.SetAccount(Accounts.Trakt);
+            using var http = new HttpClient();
+            var trakt = new TraktClient(store, http);
+            var runner = new SyncRunner(store, new RecentReader(() => null), trakt) { Live = true };
+            var mock = new Session { StopReading = true };
+            WatchController Create() => new(store, runner, trakt, _ => throw new Exception(), default, _ => mock);
+            var db = new WatchStorage(store);
+            var sync = Create();
+            await sync.SignInAsync(RatingSite.Douban, () => Task.CompletedTask);
+            check(mock.Verifications.Count == 0 && !sync.CanRestore, "first login does not look up an absent preview");
+            var snapshot = Empty();
+            snapshot.Douban["1889243"] = Entry("1889243", 5);
+            var catalog = Movies();
+            catalog.Confirmed[Movie.Key] = new(Movie, "1889243");
+            var saved = new WatchJournal
+            {
+                Options = new(Ratings: true, Private: false, Automatic: true, Minutes: 37),
+                NextRun = Now, CatalogWarning = "previous warning",
+                PriorSignals = ["D:1889243"], Removed = ["I:tt0111161"], Excluded = ["T:Movie:8"]
+            };
+            var op = WatchPlanner.Build(snapshot, catalog, saved).Rows.Single().Tasks.First();
+            saved.Approved.Add(op.Key);
+            saved.AfterWatch[op.Key] = op.RatingOnlyKey!;
+            saved.Errors[op.Key] = "waiting";
+            saved.Log("test", "saved");
+            db.Save(snapshot);
+            db.Save(Accounts, catalog);
+            db.Save(Accounts, saved);
+            db.Activate(Accounts);
+            sync = Create();
+            var original = sync.View;
+            foreach (var site in new[] { RatingSite.Douban, RatingSite.Imdb, RatingSite.Trakt })
+            {
+                await sync.SignInAsync(site, () =>
+                {
+                    sync.CheckDue();
+                    sync.Start(requested: [op.Key]);
+                    sync.Clear();
+                    check(sync.Busy && sync.SigningIn && !sync.Writing && sync.View is null &&
+                        !sync.Items(null).Any() && db.Profile is null && db.WasActive(Accounts),
+                        $"{site} sign-in hides private records and blocks sync and clear until identity is known");
+                    return Task.CompletedTask;
+                });
+                check(ReferenceEquals(original, sync.View) && sync.View is not null && !sync.Busy && sync.Error is null &&
+                    mock.Verifications.Last() == (Accounts, site) && db.Profile == Accounts &&
+                    JsonSerializer.Serialize(db.Load()!.Journal) == JsonSerializer.Serialize(saved),
+                    $"{site} reauthentication preserves the complete journal and cached preview");
+            }
+            bool canceled = false;
+            try { await sync.SignInAsync(RatingSite.Douban, () => throw new OperationCanceledException()); }
+            catch (OperationCanceledException) { canceled = true; }
+            check(canceled && sync.View?.Snapshot.At == Now && db.Profile == Accounts,
+                "closing the sign-in window still rechecks the original identity");
+
+            mock.IdentityError = new WatchFailure("limited");
+            await sync.SignInAsync(RatingSite.Douban, () => Task.CompletedTask);
+            check(sync.View is null && sync.CanRestore && sync.Error == "limited" && !sync.Busy &&
+                db.Profile is null && db.WasActive(Accounts) && db.Snapshot(Accounts)?.FullAt == Now,
+                "unverified identity keeps the saved account offline and retryable");
+            mock.IdentityError = null;
+            sync = Create();
+            sync.Restore();
+            await sync.WaitAsync();
+            check(mock.Verifications.Last() == (null, null) && sync.View is { Journal.Paused: false } &&
+                sync.View.Catalog.Confirmed[Movie.Key].Douban == "1889243" &&
+                JsonSerializer.Serialize(sync.View.Journal) == JsonSerializer.Serialize(saved),
+                "after restart all three IDs must verify before restoring the same account and its existing schedule");
+
+            var other = Accounts with { Douban = "other" };
+            mock.Data = Empty() with { Accounts = other };
+            await sync.SignInAsync(RatingSite.Douban, () => Task.CompletedTask);
+            check(sync.View is null && !sync.CanRestore && !sync.Items(null).Any() &&
+                db.Profile is null && db.Snapshot(Accounts) is not null && db.Snapshot(other) is null,
+                "a different Douban user cannot see or replace the old user's records");
+            db.Save(mock.Data with { At = Now.AddDays(1) });
+            db.Save(other, new WatchJournal { Options = new(Automatic: true) });
+            await sync.SignInAsync(RatingSite.Douban, () => Task.CompletedTask);
+            check(sync.View is { Rows.Length: 0, Journal.Paused: true } && sync.View.Snapshot.Accounts == other &&
+                sync.View.Journal.Approved.Count == 0 && sync.View.Catalog.Confirmed.Count == 0,
+                "an existing second account restores only its own data and cannot resume old writes unattended");
+
+            // v1.5.2 discarded the active pointer. The newest saved snapshot
+            // belongs to someone else. Only the matching profile can be restored.
+            db.Detach();
+            mock.Data = Empty();
+            sync = Create();
+            sync.Restore();
+            await sync.WaitAsync();
+            check(sync.View?.Snapshot.At == Now && sync.View.Journal.Approved.SetEquals([op.Key]) &&
+                sync.View.Journal.Paused && sync.View.Journal.Options == saved.Options && db.Profile == Accounts,
+                "legacy recovery uses verified owners and retains the original queue, observation time and settings");
+            int calls = mock.Verifications.Count;
+            sync.Restore();
+            check(calls == mock.Verifications.Count && !sync.Busy, "recovery of an active preview is idempotent");
+            sync.Clear();
+            sync = Create();
+            sync.Restore();
+            await sync.WaitAsync();
+            check(sync.View is null && db.Snapshot(Accounts) is null && db.Snapshot(other) is not null &&
+                db.Profile is null && mock.Writes.Count == 0 && mock.HistoryReads == 0 && mock.EpisodeQueries == 0,
+                "explicitly cleared data stays cleared, with no history scans, directory lookups or writes during any login");
+        }
+        finally { dir.Delete(true); }
+    }
+
     private static async Task Restart(Action<bool, string> check)
     {
         var dir = Directory.CreateTempSubdirectory("watch-queue-");
@@ -441,15 +553,26 @@ internal static class WatchChecks
         public List<WatchOperation> Writes = [];
         public RatingSite? Fail;
         public bool StopReading;
+        public int HistoryReads;
         public Exception? LookupError;
         public Exception? DetailError;
         public ExternalEpisode[] Episodes = [];
         public int EpisodeQueries;
+        public Exception? IdentityError;
+        public List<(WatchAccounts? Previous, RatingSite? Site)> Verifications = [];
         public void Dispose() { }
         public void Bind(WatchAccounts profile) { }
-        public Task<WatchSnapshot> ScanAsync(WatchSnapshot? prior, bool ratings) =>
-            StopReading ? throw new OperationCanceledException() :
-                Task.FromResult(JsonSerializer.Deserialize<WatchSnapshot>(JsonSerializer.Serialize(Data))!);
+        public Task<WatchAccounts> IdentifyAsync(WatchAccounts? previous, RatingSite? changed)
+        {
+            Verifications.Add((previous, changed));
+            return IdentityError is null ? Task.FromResult(Data.Accounts) : throw IdentityError;
+        }
+        public Task<WatchSnapshot> ScanAsync(WatchSnapshot? prior, bool ratings)
+        {
+            HistoryReads++;
+            if (StopReading) throw new OperationCanceledException();
+            return Task.FromResult(JsonSerializer.Deserialize<WatchSnapshot>(JsonSerializer.Serialize(Data))!);
+        }
         public Task<WatchLookup?> LookupAsync(string imdb) => LookupError is null ?
             Task.FromResult<WatchLookup?>(imdb == Movie.Imdb ? new(Movie) : null) : throw LookupError;
         public Task<Media> MovieAsync(string slug) => Task.FromResult(Movie);
@@ -489,6 +612,12 @@ internal static class WatchChecks
             var handler = new Api();
             using var http = new HttpClient(handler);
             var client = new TraktClient(store, http);
+            var runner = new SyncRunner(store, new RecentReader(() => null), client);
+            using var session = new WatchSession(store, runner, client, _ => throw new Exception("unexpected site check"),
+                _ => { }, default);
+            var verified = await session.IdentifyAsync(Accounts, RatingSite.Trakt);
+            check(verified == (Accounts with { Trakt = "unit-test" }) && handler.HistoryPages == 0 && handler.Posts == 0,
+                "Trakt reauthorization checks the bound slug without contacting other providers or reading history");
             var task = new WatchOperation(Movie, RatingSite.Trakt, Movie.Key, true, Now, null, false, "");
             await client.WriteWatchAsync(task, () => true, default);
             await client.WriteWatchAsync(task, () => true, default);
@@ -541,6 +670,7 @@ internal static class WatchChecks
                 { Content = new StringContent(json, Encoding.UTF8, "application/json") };
             const string found = """[{"type":"movie","movie":{"title":"星际穿越","year":2014,"ids":{"trakt":81,"imdb":"tt0816692"}}}]""";
             var url = request.RequestUri!.AbsolutePath;
+            if (url == "/users/settings") return Reply("""{"user":{"ids":{"slug":"unit-test"}}}""");
             if (url is "/sync/history/movies" or "/sync/history/episodes")
                 Ends.Add(System.Web.HttpUtility.ParseQueryString(request.RequestUri.Query)["end_at"]);
             if (url.StartsWith("/search/imdb/")) return Reply(found);

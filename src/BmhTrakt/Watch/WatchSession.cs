@@ -10,6 +10,7 @@ namespace BmhTrakt;
 internal interface IWatchSession : IDisposable
 {
     void Bind(WatchAccounts profile);
+    Task<WatchAccounts> IdentifyAsync(WatchAccounts? previous, RatingSite? changed);
     Task<WatchSnapshot> ScanAsync(WatchSnapshot? prior, bool ratings);
     Task<WatchLookup?> LookupAsync(string imdb);
     Task<Media> MovieAsync(string slug);
@@ -29,6 +30,24 @@ internal sealed class WatchSession(LocalStore store, SyncRunner runner, TraktCli
     private readonly WatchService douban = new(RatingSite.Douban);
     private WatchAccounts? accounts;
     private long nextTrakt;
+
+    // A single in-app login only replaces that service's credentials. After
+    // a restart or an older release losing its active pointer, verify all three.
+    public async Task<WatchAccounts> IdentifyAsync(WatchAccounts? previous, RatingSite? changed)
+    {
+        stop.ThrowIfCancellationRequested();
+        if (!trakt.IsAuthorized) throw new WatchFailure("请先在「检查连接与登录」中授权 Trakt。");
+        bool Verify(RatingSite site) => previous is null || changed is null || changed == site;
+        var slug = Verify(RatingSite.Trakt)
+            ? await runner.AccountOperationAsync(() => trakt.CheckAccountAsync(stop), stop) : previous!.Trakt;
+        var i = Verify(RatingSite.Imdb)
+            ? await Locked(RatingSite.Imdb, () => imdb.OwnerAsync(stop), stop) : previous!.Imdb;
+        var d = Verify(RatingSite.Douban)
+            ? await Locked(RatingSite.Douban, () => douban.OwnerAsync(stop), stop) : previous!.Douban;
+        accounts = new(slug, i, d);
+        Guard(false);
+        return accounts;
+    }
 
     public async Task<WatchSnapshot> ScanAsync(WatchSnapshot? prior, bool ratings)
     {

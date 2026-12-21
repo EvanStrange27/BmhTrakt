@@ -87,6 +87,12 @@ internal sealed partial class TrayApp
                     if (checking || authorizing || mcpSignIns.Count > 0) return Busy();
                     await CheckServicesAsync();
                     return ServiceReport();
+                case "watch_restore":
+                    if (watch.Busy || authorizing || mcpSignIns.Count > 0) return Busy();
+                    if (watch.View is not null) return Reply.Success(watch.Status(), "already_active", "已有预览。");
+                    if (!watch.CanRestore) return Reply.Error("no_preview", "本机没有可恢复的预览。");
+                    watch.Restore();
+                    return Reply.Success(watch.Status(), "started", "正在核对账号，请通过 watch status 查看结果。");
                 case "watch_scan":
                 case "watch_episodes":
                     if (watch.Busy || authorizing || mcpSignIns.Count > 0) return Busy();

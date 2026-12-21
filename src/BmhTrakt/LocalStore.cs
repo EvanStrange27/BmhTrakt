@@ -148,6 +148,11 @@ internal sealed class LocalStore : IDisposable
 
     public string? CurrentAccount => Get("account");
 
+    public bool HasWatchSnapshots()
+    {
+        lock (gate) return Scalar("SELECT key FROM settings WHERE key GLOB $key LIMIT 1", "watch:*:snapshot") is not null;
+    }
+
     public void SetAccount(string account, string? authorization = null)
     {
         bool switched = false;
