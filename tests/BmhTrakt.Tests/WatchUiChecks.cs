@@ -72,6 +72,17 @@ internal static class WatchUiChecks
             toggle.IsChecked = true;
             toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             check(summaries.Items.Count==7, "separate opt-in includes the three cross-season episode actions");
+            foreach (var site in Find<CheckBox>(confirm).Where(c => c != toggle && !c.Content.ToString()!.StartsWith("IMDb")).ToArray())
+            {
+                site.IsChecked = false;
+                site.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
+            Render(review, 690, 600, folder, "imdb");
+            check(Find<TextBlock>(confirm).Any(t => t.Text.Contains("本地预览")) &&
+                Find<TextBlock>(confirm).Any(t => t.Text.StartsWith("仅访问 IMDb，")) &&
+                Find<TextBlock>(confirm).All(t => !t.Text.Contains("豆瓣新建")) &&
+                summaries.Items.Cast<string>().All(line => line.Contains("IMDb")),
+                "manual confirmation distinguishes the local preview from the selected online destination");
             review.Close();
             var dbFilter = Find<Button>(content).Single(button =>
                 System.Windows.Automation.AutomationProperties.GetName(button) == "筛选豆瓣已看");
@@ -128,6 +139,40 @@ internal static class WatchUiChecks
                 "the restore button recovers a saved preview without reading or writing history");
             Render(small, 822, 525, folder, "restored");
             small.Close();
+
+            // A legacy queue stored thousands of skipped writes as errors after a platform paused.
+            foreach (var play in snapshot.Trakt.Values)
+                if (play.Media.Imdb is string id) snapshot.Imdb.Remove(id);
+            var journal = new WatchJournal { CatalogWarning = "豆瓣 · 上次扫描受限" };
+            var planned = WatchPlanner.Build(snapshot, catalog, journal);
+            foreach (var task in planned.Rows.SelectMany(row => row.Tasks).Where(t => !t.ManualReview))
+            {
+                journal.Approved.Add(task.Key);
+                journal.Errors[task.Key] = task.Site.Name() + " 已暂停访问，保留任务稍后重试。";
+            }
+            var mixed = planned.Rows.Single(row => row.Key == movie.Key).Tasks;
+            journal.Errors[mixed.Last().Key] = "尚未回读到目标记录。";
+            storage.Save(snapshot);
+            storage.Save(snapshot.Accounts, journal);
+            var resumed = new WatchWindow(Create(), () => { });
+            Render(resumed, 822, 525, folder, "retry");
+            var queue = (DependencyObject)resumed.Content;
+            var grid = Find<DataGrid>(queue).Single();
+            var failed = Find<Button>(queue).Single(b => Equals(b.Content, "失败 1"));
+            var deferred = Find<Button>(queue).Single(b => Equals(b.Content, "待重试 1201"));
+            check(Find<Button>(queue).Any(b => Equals(b.Content, "继续未完成") && b.IsEnabled) &&
+                Find<TextBox>(queue).Single().ActualWidth >= 125 &&
+                Find<TextBlock>(queue).All(t => !t.Text.Contains("上次扫描受限")),
+                "a large paused queue leaves room for search and does not present a stale catalog warning");
+            failed.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            check(grid.Items.Count == 1 && grid.Items[0] is WatchLine { State: "同步失败", Row.Failed: true } line &&
+                line.Row.Key == movie.Key, "a deferred target never masks another target's failure");
+            deferred.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            check(grid.Items.Count == 1201 && grid.Items.Cast<WatchLine>().All(item =>
+                item.State == "待重试" && item.Row.Pending && !item.Row.Failed) &&
+                session.HistoryReads == 0 && session.Writes.Count == 0,
+                "legacy deferred actions remain pending without counting as failures or starting network requests");
+            resumed.Close();
         }
         finally { dir.Delete(true); }
     }

@@ -81,6 +81,7 @@ internal sealed class WatchJournal
     // drop that part, but never add a new target, change the score, or re-watch.
     public Dictionary<string, string> AfterWatch { get; init; } = new();
     public Dictionary<string, string> Errors { get; init; } = new();
+    public Dictionary<string, string> Interruptions { get; init; } = new();
     public List<WatchLog> Events { get; init; } = new();
     public HashSet<string> PriorSignals { get; set; } = new();
     public HashSet<string> Removed { get; init; } = new();
@@ -103,7 +104,8 @@ internal sealed record WatchOperation(Media Media, RatingSite Site, string Id, b
     public bool ManualReview => SeasonReview || Link?.BySequence == true;
     // An approval never survives a change of target, action, score, visibility or mapping.
     public string Key => $"{Media.Key}|{Target}|{AddWatch}|{Rating}|{Private}|{Origin}|{ExpectedImdb}/{ExpectedCount}|" +
-        (Link is not null ? $"{Link.Series}/{Link.Title.Season}/{Link.Title.Episode}/{Link.BySequence}|" :
+        (Link is not null ? $"{Link.Series}/{Link.Title.Season}/{Link.Title.Episode}/{Link.BySequence}|" +
+            (Link.ByPosition ? "position|" : "") :
             SeasonReview ? "review|" : "") +
         (Site == RatingSite.Trakt && AddWatch ? At?.ToUnixTimeSeconds() : null);
     public string? RatingOnlyKey => AddWatch && Rating.HasValue ? (this with { AddWatch = false }).Key : null;
@@ -120,6 +122,10 @@ internal sealed record WatchRow(string Key, string Title, Media? Media, string? 
     public bool NeedsMatch => Issue is not null;
     public bool Pending => Tasks.Count > 0 && !Excluded;
     public bool Review => Pending && Tasks.Any(task => task.ManualReview);
+    // Older journals recorded unattempted operations alongside actual write errors.
+    internal static bool IsDeferred(string? error) => error?.Contains("已暂停访问", StringComparison.Ordinal) == true;
+    public bool Deferred => IsDeferred(Failure);
+    public bool Failed => Failure is not null && !Deferred;
     public bool Group => Media?.Kind == Kind.Season && (!Trakt || !Imdb) || Key.StartsWith("I:", StringComparison.Ordinal) && Scope is not null;
     public bool Done => !Group && !Pending && !Excluded && !NeedsMatch && Failure is null;
     public string Reason => Excluded ? "已排除" : Failure ?? Issue ?? (Pending ? "待同步" : "已同步");

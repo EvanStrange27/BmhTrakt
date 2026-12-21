@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -10,6 +11,7 @@ namespace BmhTrakt;
 internal interface IWatchSession : IDisposable
 {
     void Bind(WatchAccounts profile);
+    Task VerifyTargetAsync(RatingSite site);
     Task<WatchAccounts> IdentifyAsync(WatchAccounts? previous, RatingSite? changed);
     Task<WatchSnapshot> ScanAsync(WatchSnapshot? prior, bool ratings);
     Task<WatchLookup?> LookupAsync(string imdb);
@@ -19,6 +21,8 @@ internal interface IWatchSession : IDisposable
     Task<WatchTitle?> SearchAsync(string imdb);
     Task<ExternalEpisode[]> EpisodesAsync(string imdb);
     Task<WatchReceipt> WriteAsync(WatchOperation task);
+    Task<WatchReceipt[]> WriteWatchesAsync(WatchOperation[] tasks) =>
+        throw new WatchFailure("当前助手不支持分组，请逐条核对。", code: "batch");
 }
 
 // Coordinate with the existing playback and rating workers. Do not hold the
@@ -29,6 +33,7 @@ internal sealed class WatchSession(LocalStore store, SyncRunner runner, TraktCli
     private readonly WatchService imdb = new(RatingSite.Imdb);
     private readonly WatchService douban = new(RatingSite.Douban);
     private WatchAccounts? accounts;
+    private HashSet<RatingSite>? verifiedTargets;
     private long nextTrakt;
 
     // A single in-app login only replaces that service's credentials. After
@@ -44,6 +49,7 @@ internal sealed class WatchSession(LocalStore store, SyncRunner runner, TraktCli
             ? await Locked(RatingSite.Imdb, () => imdb.OwnerAsync(stop), stop) : previous!.Imdb;
         var d = Verify(RatingSite.Douban)
             ? await Locked(RatingSite.Douban, () => douban.OwnerAsync(stop), stop) : previous!.Douban;
+        verifiedTargets = null;
         accounts = new(slug, i, d);
         Guard(false);
         return accounts;
@@ -70,19 +76,60 @@ internal sealed class WatchSession(LocalStore store, SyncRunner runner, TraktCli
         var i = List(imdb, RatingSite.Imdb, prior is null ? null : new(prior.Accounts.Imdb, prior.Imdb));
         var d = List(douban, RatingSite.Douban, prior is null ? null : new(prior.Accounts.Douban, prior.Douban));
         await Task.WhenAll(t, i, d);
+        verifiedTargets = null;
         accounts = new(slug, i.Result.Owner, d.Result.Owner);
         Guard(false);
         return new(accounts, now, prior?.FullAt ?? now, t.Result.History, t.Result.Ratings, t.Result.Revision,
             i.Result.Items, d.Result.Items);
     }
 
-    public void Bind(WatchAccounts profile) => accounts = profile;
+    public void Bind(WatchAccounts profile)
+    {
+        accounts = profile;
+        verifiedTargets = [];
+    }
 
-    private void Guard(bool writing)
+    // A saved queue already identifies its sources. Never rediscover or
+    // replace them while checking a destination, even on resume.
+    public async Task VerifyTargetAsync(RatingSite site)
+    {
+        if (accounts is null || verifiedTargets is null)
+            throw new WatchFailure("请先载入待同步队列。", code: "account");
+        var profile = accounts;
+        verifiedTargets.Remove(site);
+        await TargetAsync(site, async () =>
+        {
+            Guard(true, site);
+            bool matches;
+            switch (site)
+            {
+                case RatingSite.Trakt:
+                    try { matches = await TraktAsync(() => trakt.CheckAccountAsync(stop), true) == profile.Trakt; }
+                    catch (InvalidOperationException) { matches = false; }
+                    break;
+                case RatingSite.Imdb:
+                    matches = await Locked(site, () => imdb.OwnerAsync(stop), stop) == profile.Imdb;
+                    break;
+                case RatingSite.Douban:
+                    matches = await Locked(site, () => douban.OwnerAsync(stop), stop) == profile.Douban;
+                    break;
+                default: throw new ArgumentOutOfRangeException(nameof(site));
+            }
+            Guard(true, site);
+            if (!matches || accounts != profile)
+                throw new WatchFailure(site.Name() + " 账号与队列不符，请登录原账号再继续。", code: "account");
+            return true;
+        });
+        verifiedTargets.Add(site);
+    }
+
+    private void Guard(bool writing, RatingSite site = RatingSite.Trakt)
     {
         stop.ThrowIfCancellationRequested();
-        if (accounts is null || accounts.Trakt != store.CurrentAccount || !trakt.IsAuthorized)
-            throw new WatchFailure("Trakt 账号已变更，请重新扫描。");
+        if (accounts is null || accounts.Trakt != store.CurrentAccount)
+            throw new WatchFailure("本地账号已切换，请恢复原账号再继续。", code: "account");
+        if (site == RatingSite.Trakt && !trakt.IsAuthorized)
+            throw new WatchFailure("请先在「检查连接与登录」中授权 Trakt。", code: "login");
         if (writing && !runner.Live) throw new WatchFailure("已切换到预览模式，停止写入。");
     }
 
@@ -130,12 +177,68 @@ internal sealed class WatchSession(LocalStore store, SyncRunner runner, TraktCli
 
     public Task<WatchReceipt> WriteAsync(WatchOperation task)
     {
+        if (verifiedTargets is null) return WriteOnceAsync(task);
+        if (!verifiedTargets.Contains(task.Site))
+            throw new WatchFailure(task.Site.Name() + " 目标账号尚未核验。", code: "account");
+        return TargetAsync(task.Site, () => WriteOnceAsync(task));
+    }
+
+    public Task<WatchReceipt[]> WriteWatchesAsync(WatchOperation[] tasks)
+    {
+        const RatingSite site = RatingSite.Imdb;
+        if (verifiedTargets?.Contains(site) != true)
+            throw new WatchFailure("IMDb 目标账号尚未核验。", code: "account");
+        if (tasks.Length is < 1 or > 10 ||
+            tasks.Any(t => t.Site != site || !t.AddWatch || t.Rating.HasValue) ||
+            tasks.Select(t => t.Id).Distinct().Count() != tasks.Length)
+            throw new WatchFailure("仅可分组标记不同的 IMDb 已看条目。", code: "batch");
+        return TargetAsync(site, () => Locked(site, () =>
+        {
+            Guard(true, site);
+            return imdb.WriteWatchesAsync(tasks, accounts!.Imdb, stop);
+        }, stop));
+    }
+
+    // Retry a complete read-before-write transaction, never the POST itself.
+    // Release the service lock while waiting. Login, limits and uncertain
+    // verification responses must not cause an automatic resubmission.
+    private async Task<T> TargetAsync<T>(RatingSite site, Func<Task<T>> operation)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            stop.ThrowIfCancellationRequested();
+            try { return await operation(); }
+            catch (Exception ex) when (!stop.IsCancellationRequested &&
+                ex is WatchFailure or HttpRequestException or OperationCanceledException)
+            {
+                var failure = ex switch
+                {
+                    WatchFailure watch => watch,
+                    HttpRequestException { StatusCode: HttpStatusCode.Unauthorized } =>
+                        new WatchFailure(site.Name() + " 请重新授权。", code: "login"),
+                    HttpRequestException { StatusCode: HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests } =>
+                        new WatchFailure(site.Name() + " 访问受限，请稍后再试。", code: "limit"),
+                    HttpRequestException { StatusCode: not (null or HttpStatusCode.RequestTimeout or >= HttpStatusCode.InternalServerError) } =>
+                        new WatchFailure(site.Name() + " 拒绝了请求，已暂停写入。"),
+                    _ => new WatchFailure(site.Name() + " 连接中断或超时。", code: "network")
+                };
+                if (failure.Code != "network" || attempt >= 2) throw failure;
+                int seconds = attempt == 0 ? 2 : 8;
+                progress($"{site.Name()} 连接中断，{seconds} 秒后重新核对目标（{attempt + 1}/2）");
+                await Task.Delay(TimeSpan.FromSeconds(seconds), stop);
+            }
+        }
+    }
+
+    private Task<WatchReceipt> WriteOnceAsync(WatchOperation task)
+    {
         if (task.Site == RatingSite.Trakt)
             return TraktAsync(() => trakt.WriteWatchAsync(task,
-                () => runner.Live && store.CurrentAccount == accounts!.Trakt && trakt.IsAuthorized, stop), true);
+                () => runner.Live && store.CurrentAccount == accounts!.Trakt && trakt.IsAuthorized, stop,
+                fromQueue: verifiedTargets is not null), true);
         return Locked(task.Site, () =>
         {
-            Guard(true);
+            Guard(true, task.Site);
             return task.Site == RatingSite.Imdb ? imdb.WriteAsync(task, accounts!.Imdb, stop) :
                 douban.WriteAsync(task, accounts!.Douban, stop);
         }, stop);

@@ -49,6 +49,51 @@ class ImdbApi:
         self.watched = True
 '''
 
+PY_GROUPS = '''
+import json
+import sys
+
+class ImdbError(Exception):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+class ImdbApi:
+    def __init__(self, config):
+        self.watched = {'tt1111111'}
+        self.failure = FAILURE
+
+    def title(self, key):
+        return dict(id=key, titleType=dict(id='movie'), userRating=dict(value=8 if key == 'tt1111111' else None),
+                    userWatchedStatus=dict(isWatched=key in self.watched))
+
+    def _graphql(self, query, inputs, name):
+        ids = list(inputs.values())
+        print(json.dumps([name, ids]), file=sys.stderr)
+        user = {'profile': {'userId': 'viewer'}}
+        if name in ('MarkBatch', 'WatchBatch'):
+            for n, key in enumerate(ids):
+                assert key not in query and f'$id{n}: ID!' in query
+                field = 'title(id:' if name == 'WatchBatch' else 'addWatchedTitle(titleId:'
+                assert f't{n}: {field} $id{n})' in query
+        if name in ('WatchBatch', 'WatchTitle'):
+            assert 'userId' in query and 'userWatchedStatus' in query and 'userRating' in query
+            assert 'userWatchedTitles' not in query and 'titleText' not in query
+        if name in ('MarkBatch', 'MarkTitle'):
+            assert all(key not in self.watched for key in ids)
+            self.watched.update(ids[:1] if FAILURE == 'partial' else ids)
+        if self.failure and self.failure[0] == name:
+            error = self.failure
+            self.failure = None
+            raise ImdbError(error[1], error[2])
+        if name == 'WatchBatch':
+            return dict(user=user, **{f't{i}': self.title(ids[i]) for i in reversed(range(len(ids)))})
+        if name == 'WatchTitle':
+            return dict(user=user, title=self.title(ids[0]))
+        assert name in ('MarkBatch', 'MarkTitle')
+        return {}
+'''
+
 JS_RECORD = '''
 let state = {id:'1', status:'none', private:false, rating:null, tags:['original'], comment:'original'};
 export async function getPersonalRecord() { return {...state}; }
@@ -63,6 +108,80 @@ export async function editPersonalRecord(kind,id,patch,session,dry) {
 
 
 class AdapterTest(unittest.TestCase):
+    @staticmethod
+    def batch(count=3):
+        return dict(op='watches', owner=OWNER, items=[
+            dict(op='write', owner=OWNER, id=f'tt{n * 1111111:07d}', kind='movie', add=True, rating=None)
+            for n in range(1, count + 1)])
+
+    def grouped(self, commands, failure=None):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = pathlib.Path(temp)
+            module = folder / 'imdb_personal'
+            module.mkdir()
+            (module / '__init__.py').touch()
+            (module / 'api.py').write_text(f'FAILURE = {failure!r}\n' + PY_GROUPS)
+            (module / 'config.py').write_text('def load_config(): return None\n')
+            path = folder / 'offline.py'
+            path.write_bytes((BRIDGE / 'Imdb.py').read_bytes())
+            run = subprocess.run([sys.executable, '-S', str(path)],
+                                 input=''.join(json.dumps(x) + '\n' for x in commands),
+                                 text=True, capture_output=True, check=True, timeout=10)
+            rows = list(map(json.loads, run.stdout.splitlines()))
+            self.assertEqual(len(rows), len(commands))
+            return rows, list(map(json.loads, run.stderr.splitlines()))
+
+    def test_imdb_groups(self):
+        batch = self.batch(10)
+        ids = [t['id'] for t in batch['items']]
+        rows, calls = self.grouped([batch, batch])
+        self.assertEqual(rows, [dict(data=[dict(id=t, watched=True, rating=8 if t == ids[0] else None)
+                                         for t in ids])] * 2)
+        self.assertEqual(calls, [['WatchBatch', ids], ['MarkBatch', ids[1:]], ['WatchBatch', ids[1:]],
+                                 ['WatchBatch', ids]])
+
+    def test_imdb_group_guards(self):
+        batch = self.batch()
+        t = batch['items'][0]
+        commands = [self.batch(0), self.batch(11), dict(batch, items=[t, t]),
+                    dict(batch, items=[dict(t, rating=6)]), dict(batch, items=[dict(t, add=False)]),
+                    dict(batch, items=[dict(t, owner='other')]), dict(batch, items=[dict(t, kind='episode')])]
+        rows, calls = self.grouped(commands)
+        self.assertEqual([r['error'] for r in rows], ['batch'] * 5 + ['account', 'batch'])
+        self.assertEqual(calls, [['WatchBatch', [t['id']]]])
+        changed = dict(batch, owner='old', items=[dict(item, owner='old') for item in batch['items']])
+        rows, calls = self.grouped([changed])
+        self.assertEqual(rows, [{'error': 'account'}])
+        self.assertEqual(len(calls), 1)
+
+    def test_imdb_interrupted_ack(self):
+        batch = self.batch()
+        rows, calls = self.grouped([batch, batch], ('MarkBatch', 'HTTP_ERROR', 'connection lost'))
+        self.assertEqual(rows[0], {'error': 'network'})
+        self.assertTrue(all(t['watched'] for t in rows[1]['data']))
+        self.assertEqual([c[0] for c in calls], ['WatchBatch', 'MarkBatch', 'WatchBatch'])
+        rows, calls = self.grouped([batch, *batch['items']], 'partial')
+        self.assertEqual(rows[0], {'error': 'batch'})
+        self.assertTrue(all(t['data']['watched'] for t in rows[1:]))
+        self.assertEqual([c[1] for c in calls if c[0] == 'MarkTitle'], [['tt3333333']])
+
+    def test_imdb_errors(self):
+        batch = self.batch()
+        for code, detail, expected in [
+            ('AUTH_REQUIRED', '', 'login'), ('ANTI_BOT', '', 'limit'), ('RATE_LIMITED', '', 'limit'),
+            ('HTTP_ERROR', 'IMDb HTTP 401.', 'login'), ('BAD_RESPONSE', 'HTTP 429', 'limit'),
+            ('BAD_RESPONSE', 'IMDb returned a non-JSON response (HTTP 502).', 'network'),
+            ('BAD_RESPONSE', 'IMDb GraphQL: Cannot query field', 'schema'),
+            ('BAD_RESPONSE', 'IMDb GraphQL: invalid title id', 'missing')
+        ]:
+            with self.subTest(code=code, detail=detail):
+                rows, calls = self.grouped([batch], ('WatchBatch', code, detail))
+                self.assertEqual(rows, [{'error': 'batch' if expected in ('schema', 'missing') else expected}])
+                self.assertEqual(len(calls), 1)
+                rows, calls = self.grouped([batch['items'][1]], ('WatchTitle', code, detail))
+                self.assertEqual(rows, [{'error': expected}])
+                self.assertEqual(len(calls), 1)
+
     def exercise(self, command, ident):
         reads = dict(op='read', id=ident, owner=OWNER)
         write = dict(op='write', id=ident, owner=OWNER, kind='movie', private=True, add=True, rating=None)
@@ -143,6 +262,28 @@ class AdapterTest(unittest.TestCase):
             results = list(map(json.loads, r.stdout.splitlines()))
             self.assertEqual([x['error'] for x in results[:2]], ['mapping', 'mapping'])
             self.assertTrue(results[2]['data']['watched'])
+
+            # A pinned identity avoids an extra profile fetch on each write.
+            # Verify wrapped auth errors without reflecting a URL or details.
+            (folder / 'auth.js').write_text("""
+                let count = 0;
+                const errors = [{code:'CHALLENGE'}, {status:403}, {status:429},
+                    {code:'AUTH_REQUIRED'}, {status:401}, {code:'SCHEMA_MISMATCH'},
+                    {code:'CONTENT_TYPE'}, {status:404}, {code:'NETWORK'}, {status:503}];
+                export async function ensureAuth() {
+                    if (count++ === 0) return {accountId:'viewer'};
+                    throw new Error('登录', {cause: errors.shift()});
+                }
+            """, encoding='utf8')
+            expected = ['limit'] * 3 + ['login'] * 2 + ['schema'] * 2 + ['missing', 'network', 'network']
+            calls = [dict(op='identity'), write, write] + [dict(op='identity')] * len(expected)
+            r = subprocess.run(['node', str(BRIDGE / 'Douban.mjs'), str(folder)],
+                               input=''.join(json.dumps(x) + '\n' for x in calls), capture_output=True,
+                               text=True, check=True, timeout=10)
+            rows = list(map(json.loads, r.stdout.splitlines()))
+            self.assertEqual(rows[0]['data']['owner'], OWNER)
+            self.assertTrue(rows[1]['data']['private'] and rows[1] == rows[2])
+            self.assertEqual(rows[3:], [{'error': code} for code in expected])
 
 
 if __name__ == '__main__':

@@ -19,7 +19,7 @@ internal sealed record WatchLine(WatchRow Row)
     public string Douban => Row.Media?.Kind == Kind.Episode ? "—" : Mark(Row.Douban, Row.DoubanRating, Row.DoubanId);
     public string Trakt => Mark(Row.Trakt, Row.TraktRating, Row.Media?.Key);
     public string Imdb => Mark(Row.Imdb, Row.ImdbRating, Row.ImdbId);
-    public string State => Row.Excluded ? "已排除" : Row.Failure is not null ? "同步失败" :
+    public string State => Row.Excluded ? "已排除" : Row.Failed ? "同步失败" : Row.Deferred ? "待重试" :
         Row.Review ? "需确认" : Row.Pending ? (Row.NeedsMatch ? "部分待同步" : "待同步") : Row.NeedsMatch ? "待匹配" :
         Row.Group ? (Row.Media is null ? "已选季度" : "查看单集") : "已同步";
     public string Info => Row.Detail;
@@ -75,6 +75,7 @@ internal sealed partial class WatchWindow : Window
         heading.Children.Add(actions);
         heading.Children.Add(ui.Label("跨平台同步", 26));
         scan = ui.Button("扫描全部记录", (_, _) => sync.Start());
+        scan.ToolTip = "重新读取三个平台的观看记录，只更新本地预览。";
         options = ui.Button("同步设置", (_, _) => Options());
         pause = ui.Button("暂停", (_, _) => sync.Cancel());
         apply = ui.Button("同步全部待处理", (_, _) => Review(visible), true);
@@ -130,18 +131,27 @@ internal sealed partial class WatchWindow : Window
         }
         top.Children.Add(cards);
 
-        var tools = new DockPanel { Margin = new Thickness(0, 2, 0, 6) };
+        var tools = new Grid { Margin = new Thickness(0, 2, 0, 6) };
+        tools.ColumnDefinitions.Add(new() { Width = new GridLength(4, GridUnitType.Star) });
+        tools.ColumnDefinitions.Add(new() { MinWidth = 140 });
         var buttons = ui.Row();
         foreach (var (key, label) in new[] { ("all", "全部"), ("pending", "待同步"), ("review", "需确认"), ("match", "待匹配"),
-            ("failed", "失败"), ("excluded", "排除"), ("done", "已同步") })
+            ("failed", "失败"), ("deferred", "待重试"), ("excluded", "排除"), ("done", "已同步") })
         {
             var b = ui.Button(label, (_, _) => { filter = key; Filter(); });
             b.Margin = new Thickness(0, 0, 5, 0);
             tabs[key] = (b, label);
             buttons.Children.Add(b);
         }
-        tools.Children.Add(buttons);
+        tabs["pending"].Button.ToolTip = "还有操作未完成，包括需确认、失败和待重试的记录。";
+        tabs["failed"].Button.ToolTip = "已尝试同步，但核对、写入或回读时出错。选中作品查看原因。";
+        tabs["deferred"].Button.ToolTip = "目标平台暂停访问后暂未执行的任务。恢复后可点「继续未完成」。";
+        tools.Children.Add(new Viewbox
+        {
+            Child = buttons, StretchDirection = StretchDirection.DownOnly, HorizontalAlignment = HorizontalAlignment.Left
+        });
         var find = new Grid { Margin = new Thickness(6, 0, 0, 0) };
+        Grid.SetColumn(find, 1);
         search = ui.Input();
         search.Margin = new Thickness(0, 4, 0, 4);
         var hint = ui.Label("搜索片名或编号", muted: true);
@@ -167,6 +177,7 @@ internal sealed partial class WatchWindow : Window
         bottom.Children.Add(detail);
         var edit = ui.Row();
         selected = ui.Button("同步选中", (_, _) => Review(sync.View?.IncludeEpisodes(Selection()) ?? []));
+        selected.ToolTip = apply.ToolTip = "使用本地预览，只访问确认写入的目标平台。若来源有变化，请先扫描全部记录。";
         match = ui.Button("校对匹配", (_, _) => MatchSelection());
         exclude = ui.Button("排除", (_, _) =>
         {
@@ -178,6 +189,7 @@ internal sealed partial class WatchWindow : Window
             if (sync.View is not { } v) return;
             Review(v.Rows, onlyQueue: true);
         });
+        retry.ToolTip = "核对上次已确认但未完成的全部操作，不受当前筛选影响。只访问本次勾选的目标平台。";
         edit.Children.Add(selected);
         edit.Children.Add(match);
         edit.Children.Add(exclude);
@@ -264,6 +276,7 @@ internal sealed partial class WatchWindow : Window
                 ("待匹配", dark ? Brushes.Gold : Brushes.SaddleBrown),
                 ("需确认", dark ? Brushes.Gold : Brushes.SaddleBrown),
                 ("部分待同步", dark ? Brushes.Gold : Brushes.SaddleBrown),
+                ("待重试", dark ? Brushes.LightSkyBlue : Brushes.SteelBlue),
                 ("待同步", dark ? Brushes.Plum : ui.Accent), ("同步失败", dark ? Brushes.Salmon : Brushes.Firebrick)
             })
             {
@@ -329,7 +342,7 @@ internal sealed partial class WatchWindow : Window
         progress.IsIndeterminate = sync.Busy;
         footer.Text = recover || sync.Restoring ? "恢复只核对登录账号，不重新读取观看历史。" :
             v is null ? "先登录三个账号，再扫描观看记录。首次扫描只生成预览。" :
-            $"上次读取 {v.Snapshot.At.ToLocalTime():MM-dd HH:mm}    ·    " +
+            $"上次扫描 {v.Snapshot.At.ToLocalTime():MM-dd HH:mm}    ·    " +
             (v.Journal.Paused && v.Journal.Options.Automatic ? "自动同步已暂停" : v.Journal.Options.Automatic
                 ? $"自动同步每 {v.Journal.Options.Minutes} 分钟" : "自动同步已关闭") +
             (v.Journal.Options.Ratings ? "    ·    补齐未评星级" : "    ·    只同步已看") +
@@ -348,8 +361,10 @@ internal sealed partial class WatchWindow : Window
 
     private void ShowProgress()
     {
-        message.Text = sync.Message.Length > 0 ? sync.Message : sync.View?.Journal.Options.Automatic == true ?
-            "自动同步已配置。历史差异可在下方选中后单独同步。" : "扫描只读取记录。确认前不会修改平台账号。";
+        message.Text = sync.Message.Length > 0 ? sync.Message : sync.View is null ?
+            "扫描只读取记录。确认前不会修改平台账号。" :
+            "手动同步使用本地预览，只访问勾选的目标平台。若来源有变化，请先扫描全部记录。";
+        message.ToolTip = message.Text;
     }
 
     private void Filter()
@@ -367,6 +382,7 @@ internal sealed partial class WatchWindow : Window
         var scoped = (view?.Rows ?? []).Where(row => WatchController.InScope(row, sourceFilter, kindFilter) &&
             (term.Length == 0 || SearchMatches(view!.Snapshot, row, term))).ToArray();
         tabs["review"].Button.Visibility = view?.Rows.Any(r => r.Review) == true ? Visibility.Visible : Visibility.Collapsed;
+        tabs["deferred"].Button.Visibility = view?.Rows.Any(r => r.Deferred && !r.Excluded) == true ? Visibility.Visible : Visibility.Collapsed;
         if (tabs[filter].Button.Visibility == Visibility.Collapsed) filter = "all";
         foreach (var (id, tab) in tabs)
         {

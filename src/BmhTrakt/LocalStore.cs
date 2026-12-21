@@ -102,6 +102,20 @@ internal sealed class LocalStore : IDisposable
 
     public void SetJson<T>(string key, T value) => Set(key, JsonSerializer.Serialize(value));
 
+    // A receipt and the removal of its approval must survive a crash together.
+    public void SaveWatchProgress(string snapshotKey, WatchSnapshot snapshot, string journalKey, WatchJournal journal)
+    {
+        var data = JsonSerializer.Serialize(snapshot);
+        var log = JsonSerializer.Serialize(journal);
+        lock (gate)
+        {
+            using var tx = db.BeginTransaction();
+            SetSetting(snapshotKey, data, tx);
+            SetSetting(journalKey, log, tx);
+            tx.Commit();
+        }
+    }
+
     public CachedAudienceScore? GetAudienceScore(AudienceTarget target)
     {
         lock (gate)

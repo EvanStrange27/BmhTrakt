@@ -7,8 +7,10 @@ namespace BmhTrakt;
 internal sealed record ImdbEpisodeList(DateTimeOffset At, ExternalEpisode[] Episodes);
 internal sealed record EpisodeMatch(string Series, ExternalEpisode Title, bool BySequence)
 {
+    public bool ByPosition { get; init; }
     public string Note => $"IMDb 第 {Title.Season} 季第 {Title.Episode} 集" +
-        (BySequence ? " · 连续首播日对应，需手动确认" : " · 季集号与首播日一致");
+        (ByPosition ? " · 全季集数、季集号和首播日对应，需手动确认" :
+            BySequence ? " · 连续首播日对应，需手动确认" : " · 季集号与首播日一致");
 }
 
 // Some catalogues split the same series differently. Require the same parent ID,

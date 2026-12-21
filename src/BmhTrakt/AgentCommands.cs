@@ -87,6 +87,17 @@ internal sealed partial class TrayApp
                     if (checking || authorizing || mcpSignIns.Count > 0) return Busy();
                     await CheckServicesAsync();
                     return ServiceReport();
+                case "watch_login":
+                    if (watch.Busy || checking || authorizing || mcpSignIns.Count > 0) return Busy();
+                    var site = Enum.Parse<RatingSite>(request.Text("target")!, true);
+                    if (site == RatingSite.Trakt && string.IsNullOrWhiteSpace(trakt.ClientId))
+                        return Reply.Error("not_configured", "请先在设置中填写 Trakt Client ID。");
+                    _ = site == RatingSite.Trakt ? SignInAsync(trakt.ClientId!) : CheckMcpServiceAsync(site, true);
+                    return Reply.Success(new { target = request.Text("target") }, "started", "请在登录窗口完成操作。");
+                case "watch_plan" or "watch_apply" or "watch_candidates" or "watch_confirm":
+                    if (watch.Busy || authorizing || mcpSignIns.Count > 0) return Busy();
+                    try { return WatchSelection(request); }
+                    catch (WatchFailure e) { return Reply.Error("invalid_selection", e.Message); }
                 case "watch_restore":
                     if (watch.Busy || authorizing || mcpSignIns.Count > 0) return Busy();
                     if (watch.View is not null) return Reply.Success(watch.Status(), "already_active", "已有预览。");
@@ -146,6 +157,38 @@ internal sealed partial class TrayApp
     }
 
     private static Reply Busy() => Reply.Error("busy", "请等待当前操作完成，重启或退出前请先关闭应用窗口。");
+
+    private Reply WatchSelection(Request request)
+    {
+        if (request.Command == "watch_apply" && !watch.Live)
+            return Reply.Error("mode_mismatch", "请先在应用中启用实际同步。");
+        if (watch.View is not { } view) return Reply.Error("no_preview", "请先恢复或扫描三端预览。");
+        string? key = request.Text("key");
+        bool Valid(string digest) => string.Equals(request.Text("plan"), digest, StringComparison.OrdinalIgnoreCase);
+        static Reply Changed() => Reply.Error("plan_changed", "计划已变化或没有相符的操作，请重新核对本地预览。");
+        if (request.Command is "watch_candidates" or "watch_confirm")
+        {
+            var candidates = WatchCandidates.Build(view).Where(c => key is null || c.Key == key)
+                .OrderBy(c => c.Key, StringComparer.Ordinal).ToArray();
+            string digest = WatchPlan.Hash(view, new { key, candidates });
+            if (request.Command == "watch_candidates")
+                return Page(request, candidates.Select(c => new { c.Key, title = c.Link.Media.Label,
+                    trakt = c.Link.Media.Key, c.Link.WholeSeries, c.Link.Douban, c.Evidence }), new { plan = digest });
+            if (candidates.Length == 0 || !Valid(digest)) return Changed();
+            watch.ConfirmCandidates(view, candidates);
+            return Reply.Success(new { confirmed = candidates.Length, status = watch.Status() });
+        }
+        var target = request.Text("target")!;
+        var scope = request.Text("scope")!;
+        var plan = WatchPlan.Build(view, Enum.Parse<RatingSite>(target, true), scope, key);
+        var summary = new { target, scope, key, plan = plan.Digest, scanned = view.Snapshot.At,
+            count = plan.Tasks.Length, watches = plan.Tasks.Count(t => t.AddWatch), ratings = plan.Tasks.Count(t => t.Rating.HasValue),
+            review = plan.Tasks.Count(t => t.ManualReview), privateDouban = plan.Tasks.Any(t => t.Private) };
+        if (request.Command == "watch_plan") return Reply.Success(summary);
+        if (plan.Tasks.Length == 0 || !Valid(plan.Digest)) return Changed();
+        watch.Start(requested: plan.Tasks.Select(t => t.Key).ToHashSet(), resolve: false);
+        return Reply.Success(summary, "started", "已启动目标平台同步，请通过 watch status 查看进度。");
+    }
     private static Reply MissingRating() => Reply.Error("not_found", "该条目不在当前账号的待评分列表中。");
     private Draft? FindPending(string key) => store.ReadPendingRatings(DateTimeOffset.UtcNow).FirstOrDefault(d => d.Media.Key == key);
 

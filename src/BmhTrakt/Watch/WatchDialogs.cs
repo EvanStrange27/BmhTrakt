@@ -4,6 +4,7 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Media;
 
 namespace BmhTrakt;
@@ -37,7 +38,8 @@ internal sealed partial class WatchWindow
     {
         var body = ui.Body();
         var window = Dialog("确认跨平台同步", 710, body);
-        body.Children.Add(ui.Label("写入前会重新读取三端记录，跳过已看作品并保留已有评分。", muted: true));
+        body.Children.Add(ui.Label($"使用 {view.Snapshot.At.ToLocalTime():MM-dd HH:mm} 的本地预览，只访问勾选的目标平台。若来源有变化，请先重新扫描。", muted: true));
+        body.Children.Add(ui.Label("核对目标账号后逐项检查，跳过已看标记，保留已有评分。写入后会回读确认。", 13, true));
         var switches = new Dictionary<RatingSite, CheckBox>();
         var reviewCount = operations.Count(t => t.ManualReview);
         var includeReview = Option($"包含 {reviewCount} 项按连续首播日推断的跨季对应", false);
@@ -52,19 +54,17 @@ internal sealed partial class WatchWindow
             body.Children.Add(toggle);
             switches.Add(group.Key, toggle);
         }
-        var warnings = new List<string>();
-        if (switches.ContainsKey(RatingSite.Douban))
-            warnings.Add(view.Journal.Options.Private ? "豆瓣新建记录仅自己可见，已有条目保留原隐私设置。" :
-                "允许在豆瓣公开新增的观看记录。");
-        if (switches.ContainsKey(RatingSite.Trakt))
-            warnings.Add("Trakt 可能将已看作品移出想看列表，已看单集会影响续播进度。");
-        if (operations.Any(t => t.Site == RatingSite.Trakt && t.AddWatch && t.At is null))
-            warnings.Add("没有标记日期的作品会按 Trakt 的未知日期处理。");
-        if (operations.Any(t => t.Site != RatingSite.Trakt && t.AddWatch))
-            warnings.Add("IMDb 和豆瓣以平台实际标记时间为准。");
-        if (operations.Any(t => t.Rating.HasValue)) warnings.Add("评分会提交到选中的平台，按平台的可见范围展示。");
-        foreach (var line in warnings) body.Children.Add(ui.Label(line, 13, muted: true));
-        var list = new ListBox { Height = 185, Background = ui.Surface, Foreground = ui.Text, BorderBrush = ui.Border };
+        var warnings = new StackPanel();
+        body.Children.Add(warnings);
+        var line = new FrameworkElementFactory(typeof(TextBlock));
+        line.SetBinding(TextBlock.TextProperty, new Binding());
+        line.SetValue(TextBlock.TextWrappingProperty, TextWrapping.Wrap);
+        var list = new ListBox
+        {
+            Height = 185, Background = ui.Surface, Foreground = ui.Text, BorderBrush = ui.Border,
+            ItemTemplate = new DataTemplate { VisualTree = line }
+        };
+        ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
         body.Children.Add(list);
         var summary = ui.Label("");
         body.Children.Add(summary);
@@ -87,9 +87,23 @@ internal sealed partial class WatchWindow
                 toggle.IsEnabled = available.Length != 0;
             }
             var chosen = Picked();
-            list.ItemsSource = chosen.Select(t => $"{t.Media.Label}    ·    {t.Action}" +
-                (t.AddWatch && t.Site == RatingSite.Trakt ? $"    ·    {t.At?.ToLocalTime().ToString("yyyy-MM-dd") ?? "日期未知"}" : "")).ToArray();
-            summary.Text = $"将提交 {chosen.Length} 项操作，可在执行期间暂停。";
+            var sites = chosen.Select(t => t.Site).Distinct().ToArray();
+            warnings.Children.Clear();
+            void Warn(string line) => warnings.Children.Add(ui.Label(line, 13, muted: true));
+            if (sites.Contains(RatingSite.Douban))
+                Warn(view.Journal.Options.Private ? "豆瓣新建记录仅自己可见，已有条目保留原隐私设置。" :
+                    "允许在豆瓣公开新增的观看记录。");
+            if (chosen.Any(t => t.Site == RatingSite.Trakt && t.AddWatch))
+                Warn("Trakt 可能将已看作品移出想看列表，已看单集会影响续播进度。");
+            if (chosen.Any(t => t.Site == RatingSite.Trakt && t.AddWatch && t.At is null))
+                Warn("没有标记日期的作品会按 Trakt 的未知日期处理。");
+            var dated = chosen.Where(t => t.Site != RatingSite.Trakt && t.AddWatch).Select(t => t.Site.Name()).Distinct();
+            if (string.Join("、", dated) is { Length: > 0 } names) Warn($"{names} 的观看日期以平台实际标记时间为准。");
+            if (chosen.Any(t => t.Rating.HasValue)) Warn("评分会提交到选中的平台，按平台的可见范围展示。");
+            list.ItemsSource = chosen.Select(t => $"{t.Media.Label}  ·  {t.Action}" +
+                (t.AddWatch && t.Site == RatingSite.Trakt ? $"  ·  {t.At?.ToLocalTime().ToString("yyyy-MM-dd") ?? "日期未知"}" : "")).ToArray();
+            summary.Text = chosen.Length == 0 ? "请选择要写入的目标平台。" :
+                $"仅访问 {string.Join("、", sites.Select(s => s.Name()))}，提交 {chosen.Length} 项操作，可随时暂停。";
             yes.IsEnabled = chosen.Length != 0;
         }
         foreach (var checkbox in switches.Values) checkbox.Click += (_, _) => Render();

@@ -25,7 +25,7 @@ internal sealed record Argument(string Name, string Description, bool Required =
         _ => value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 and <= 512 } text &&
             !string.IsNullOrWhiteSpace(text) && !text.Any(char.IsControl) && (Choices is null || Choices.Contains(text)) &&
             (Name != "version" || Regex.IsMatch(text, @"^[0-9]+\.[0-9]+\.[0-9]+\z")) &&
-            (Name != "sha256" || Regex.IsMatch(text, @"^[a-fA-F0-9]{64}\z"))
+            (Name is not ("sha256" or "plan") || Regex.IsMatch(text, @"^[a-fA-F0-9]{64}\z"))
     };
 }
 
@@ -36,6 +36,11 @@ internal sealed record Command(string Name, string Description, bool ReadOnly, b
     private static readonly Argument Offset = new("offset", "跳过条数，默认 0", false, "integer");
     private static readonly Argument Version = new("version", "目标稳定版 X.Y.Z，取自 update check");
     private static readonly Argument Digest = new("sha256", "可选的完整更新包 SHA-256，必须与发布清单一致", false);
+    private static readonly Argument Target = new("target", "唯一目标平台", Choices: ["imdb", "trakt", "douban"]);
+    private static readonly Argument Scope = new("scope", "queued 已确认的剩余队列，pending 新的直接匹配，review 新的跨季匹配（须人工核验）",
+        Choices: ["queued", "pending", "review"]);
+    private static readonly Argument Row = new("key", "仅此行或候选的完整 key，省略时包括所选范围全部项目", false);
+    private static readonly Argument Plan = new("plan", "已核对且获用户授权的本地操作计划 SHA-256，计划变化时拒绝执行");
     public static readonly Command[] All =
     [
         new("status", "读取托盘运行版本、同步状态、待处理数量和更新状态，不启动应用", true, false),
@@ -54,7 +59,13 @@ internal sealed record Command(string Name, string Description, bool ReadOnly, b
         new("watch_list", "分页查看本地三端预览，可能包含片名和评分", true, false, Limit, Offset,
             new Argument("source", "只看该平台已看的条目及其展开的单集", false, Choices: ["all", "douban", "trakt", "imdb"]),
             new Argument("kind", "作品类型", false, Choices: ["all", "movie", "episode", "season", "unknown"]),
-            new Argument("filter", "筛选条件", false, Choices: ["all", "pending", "review", "match", "failed", "excluded", "done"])),
+            new Argument("filter", "筛选条件", false, Choices: ["all", "pending", "review", "match", "failed", "deferred", "excluded", "done"])),
+        new("watch_plan", "从本地预览生成单平台操作计划和摘要，不访问网站", true, false, Target, Scope, Row),
+        new("watch_apply", "按已核对的计划实际提交已看和缺失评分。仅限用户明确授权，review 需要确认匹配。通过 watch status 检查结果",
+            false, true, Target, Scope, Row, Plan, new Argument("mode", "必须处于实际同步模式", Choices: ["live"])),
+        new("watch_candidates", "从本地预览列出有独立证据的季度匹配候选和计划，仅供核对。计划涵盖所有分页", true, false, Row, Limit, Offset),
+        new("watch_confirm", "仅在用户授权且已经核对候选后保存该计划的季度匹配，不向平台写入", false, false, Row, Plan),
+        new("watch_login", "仅在用户要求时打开指定平台的登录窗口，由用户完成登录", false, true, Target),
         new("ratings_list", "列出近七天待评分项目及各平台已确认的个人评分，按最近观看排序", true, false, Limit, Offset),
         new("ratings_check", "查询指定项目的个人评分，在本地标记已评平台，不向平台提交评分", false, true, Key),
         new("matches_list", "列出尚未匹配到 Trakt 的条目", true, false, Limit, Offset),

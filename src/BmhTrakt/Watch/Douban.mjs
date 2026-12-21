@@ -41,12 +41,20 @@ async function detail(auth, id) {
 }
 
 let session;
+let verifiedQueue = false;
 async function handle(req) {
-    if (!session || req.op === 'write' || req.op === 'identity') session = await ensureAuth();
+    // A manual queue pins the authenticated session returned by its explicit
+    // identity check. A scan and its subsequent writes still re-check login.
+    if (req.op === 'history') verifiedQueue = false;
+    if (!session || req.op === 'identity' || (req.op === 'write' && !verifiedQueue))
+        session = await ensureAuth();
     const auth = session;
     requireValue(auth.accountId, 'login');
     const owner = createHash('sha256').update(String(auth.accountId)).digest('hex');
-    if (req.op === 'identity') return {owner};
+    if (req.op === 'identity') {
+        verifiedQueue = true;
+        return {owner};
+    }
     const initial = req.op === 'history' && req.cursor == null && req.owner == null;
     requireValue(initial || req.owner === owner, 'account');
     if (req.op === 'history') {
@@ -78,6 +86,8 @@ async function handle(req) {
     }
     const before = await getPersonalRecord('movie', id, auth.cookies);
     requireValue(before.id === id && ['none','wish','do','collect'].includes(before.status));
+    requireValue(typeof before.private === 'boolean' && (before.rating === null ||
+        Number.isInteger(before.rating) && before.rating >= 1 && before.rating <= 5));
     const status = rec => ({id, watched: rec.status === 'collect', rating: rec.rating, private: rec.private});
     if (req.op === 'read') return status(before);
     requireValue(req.owner === owner && typeof req.private === 'boolean', 'account');
@@ -97,15 +107,39 @@ async function handle(req) {
     return status(result.after);
 }
 
+function failure(error) {
+    if (error.watchError) return error.watchError;
+    // ensureAuth can wrap a transport/challenge error in a login message.
+    // Classify its underlying cause first and never output URLs or messages.
+    const cause = error.code || error.status ? error : error.cause ?? error;
+    const reason = String(cause.message);
+    const status = cause.status ?? Number(reason.match(/\bHTTP\s+(\d{3})\b/i)?.[1]);
+    if (cause.code === 'CHALLENGE' || status === 429 || status === 403 ||
+        /频繁|访问受限|验证码|访问验证|挑战|anti-bot|challenge|captcha|too many requests/i.test(reason))
+        return 'limit';
+    if (cause.code === 'AUTH_REQUIRED' || status === 401)
+        return 'login';
+    if (status === 404 || /条目不存在|条目已被移除/.test(reason)) return 'missing';
+    if (['SCHEMA_MISMATCH', 'CONTENT_TYPE', 'INVALID_JSON'].includes(cause.code)) return 'schema';
+    if (cause.code === 'NETWORK' ||
+        [408, 500, 502, 503, 504].includes(status) ||
+        /fetch failed|network|time.?out|timed out|超时|ECONN|ENOTFOUND|EAI_AGAIN/i.test(reason + ' ' + cause.code))
+        return 'network';
+    if (/登录|账号|authentication is required/i.test(reason)) return 'login';
+    if (/未确认|提交|核对/.test(reason)) return 'verify';
+    return 'schema';
+}
+
 const lines = createInterface({input: process.stdin, crlfDelay: Infinity});
 for await (const line of lines) {
     try {
         process.stdout.write(JSON.stringify({data: await handle(JSON.parse(line))}) + '\n');
     } catch (error) {
-        const reason = String(error.message);
-        const code = error.watchError || (/频繁|429|403|验证码|访问验证|挑战/.test(reason) ? 'limit'
-            : /404|条目不存在|条目已被移除/.test(reason) ? 'missing'
-            : /登录|账号/.test(reason) ? 'login' : /未确认|提交|核对/.test(reason) ? 'verify' : 'network');
+        const code = failure(error);
+        if (code === 'login' || code === 'account') {
+            session = undefined;
+            verifiedQueue = false;
+        }
         process.stdout.write(JSON.stringify({error: code}) + '\n');
     }
 }

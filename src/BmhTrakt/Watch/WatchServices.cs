@@ -32,9 +32,10 @@ internal sealed record WatchReceipt(string Id, bool Watched, int? Rating);
 internal sealed record ExternalEpisode(string Id, int? Season, int? Episode, DateOnly? Date);
 internal sealed record EpisodeIdPage(string Owner, string Parent, int Total, ExternalEpisode[] Items, string? Cursor);
 
-internal sealed class WatchFailure(string message, bool halt = true) : Exception(message)
+internal sealed class WatchFailure(string message, bool halt = true, string code = "other") : Exception(message)
 {
     public bool Halt { get; } = halt;
+    public string Code { get; } = code;
 }
 
 // One isolated, sequential adapter per service and operation. No access tokens,
@@ -61,7 +62,7 @@ internal sealed class WatchService(RatingSite site) : IDisposable
         }
     }
 
-    private async Task<T?> Request<T>(object command, CancellationToken stop) where T : class
+    private async Task<T?> Request<T>(object command, CancellationToken stop, int titles = 1) where T : class
     {
         stop.ThrowIfCancellationRequested();
         var wait = nextRead - Environment.TickCount64;
@@ -73,7 +74,7 @@ internal sealed class WatchService(RatingSite site) : IDisposable
             var child = worker ??= Start();
             await child.StandardInput.WriteLineAsync(JsonSerializer.Serialize(command, Json).AsMemory(), timeout.Token);
             var line = await child.StandardOutput.ReadLineAsync(timeout.Token);
-            if (line is null) throw new WatchFailure($"{site.Name()} 助手已退出，请检查本地 MCP 版本。");
+            if (line is null) throw new EndOfStreamException();
             using var parsed = JsonDocument.Parse(line);
             var root = parsed.RootElement;
             if (root.Text("error") is { } code)
@@ -81,23 +82,35 @@ internal sealed class WatchService(RatingSite site) : IDisposable
                 var reason = code switch
                 {
                     "login" => "请重新登录。",
-                    "account" => "账号已变更，请重新扫描。",
+                    "account" => "账号与队列不符，请登录原账号再继续。",
                     "partial" => "分页不完整，保留上次结果。",
                     "limit" => "访问受限，请稍后再试或完成登录验证。",
-                    "missing" or "mapping" => "条目标识或类型不符，请核对匹配。",
+                    "missing" => "无法取得指定条目的详情，未能核验。",
+                    "mapping" => "条目编号、类型或分季信息与预览不符，请核对匹配。",
                     "verify" => "写入尚未确认，下次先回读。",
                     "schema" => "返回格式变化，已暂停。",
-                    _ => "连接失败，请稍后再试。"
+                    "network" => "连接中断，已保留进度。",
+                    "batch" => "分组写入未能全部核对，请切换为逐条核对。",
+                    _ => "助手返回未知错误，已暂停。"
                 };
-                throw new WatchFailure(site.Name() + " · " + reason, code is not ("missing" or "mapping" or "verify"));
+                throw new WatchFailure(site.Name() + " · " + reason, code is not ("missing" or "mapping" or "verify"), code);
             }
             return root.GetProperty("data").Deserialize<T>(Json);
         }
-        catch (OperationCanceledException) when (!stop.IsCancellationRequested)
-        { throw new WatchFailure(site.Name() + " 连接超时，请稍后重新扫描。"); }
-        catch (Exception ex) when (ex is IOException or JsonException or KeyNotFoundException)
-        { throw new WatchFailure(site.Name() + " 返回不完整，请检查本地助手。"); }
-        finally { nextRead = Environment.TickCount64 + (site == RatingSite.Douban ? 1050 : 350); }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException)
+        {
+            // A late reply from a timed-out command must never be used as the
+            // next command's receipt. Reopen the helper on the next preflight.
+            StopWorker();
+            stop.ThrowIfCancellationRequested();
+            throw new WatchFailure(site.Name() + " 助手连接中断或超时。", code: "network");
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            StopWorker();
+            throw new WatchFailure(site.Name() + " 返回不完整，请检查本地助手。", code: "schema");
+        }
+        finally { nextRead = Environment.TickCount64 + (site == RatingSite.Douban ? 1050 : 350 * titles); }
     }
 
     private sealed record Identity(string Owner);
@@ -106,7 +119,7 @@ internal sealed class WatchService(RatingSite site) : IDisposable
     {
         var result = await Request<Identity>(new { op = "identity" }, stop);
         if (result?.Owner is not { Length: 64 } owner || !owner.All(char.IsAsciiHexDigitLower))
-            throw new WatchFailure(site.Name() + " 未返回有效的账号标识。");
+            throw new WatchFailure(site.Name() + " 未返回有效的账号标识。", code: "schema");
         return owner;
     }
 
@@ -188,28 +201,48 @@ internal sealed class WatchService(RatingSite site) : IDisposable
         return episodes.Values.ToArray();
     }
 
+    private static object WriteCommand(WatchOperation task, string owner) => new
+    {
+        op = "write", id = task.Id, owner, rating = task.Rating, @private = task.Private, add = task.AddWatch,
+        kind = task.Media.Kind switch { Kind.Episode => "episode", Kind.Season => "series", _ => "movie" },
+        expected = task.ExpectedImdb, count = task.ExpectedCount, parent = task.Link?.Series,
+        season = task.Link?.Title.Season, episode = task.Link?.Title.Episode
+    };
+
+    private bool Confirmed(WatchOperation task, WatchReceipt? result) =>
+        result is { Watched: true } && result.Id == task.Id &&
+        (!task.Rating.HasValue || result.Rating.HasValue) &&
+        (result.Rating is not int score || score >= 1 && score <= site.Stars(10));
+
     public async Task<WatchReceipt> WriteAsync(WatchOperation task, string owner, CancellationToken stop)
     {
-        var result = await Request<WatchReceipt>(new
-        {
-            op = "write", id = task.Id, owner, rating = task.Rating, @private = task.Private, add = task.AddWatch,
-            kind = task.Media.Kind switch { Kind.Episode => "episode", Kind.Season => "series", _ => "movie" },
-            expected = task.ExpectedImdb, count = task.ExpectedCount, parent = task.Link?.Series,
-            season = task.Link?.Title.Season, episode = task.Link?.Title.Episode
-        }, stop);
-        if (result is null || result.Id != task.Id || !result.Watched ||
-            task.Rating.HasValue && !result.Rating.HasValue ||
-            result.Rating is int score && (score < 1 || score > site.Stars(10)))
-            throw new WatchFailure(site.Name() + " 未确认写入，请重新扫描。", false);
+        var result = await Request<WatchReceipt>(WriteCommand(task, owner), stop);
+        if (result is null || !Confirmed(task, result))
+            throw new WatchFailure(site.Name() + " 未确认写入，下次先回读。", false, "verify");
         return result;
     }
 
-    public void Dispose()
+    public async Task<WatchReceipt[]> WriteWatchesAsync(WatchOperation[] tasks, string owner, CancellationToken stop)
     {
-        if (worker is null) return;
-        try { if (!worker.HasExited) worker.Kill(entireProcessTree: true); }
+        var result = await Request<WatchReceipt[]>(new
+        {
+            op = "watches", owner, items = tasks.Select(task => WriteCommand(task, owner))
+        }, stop, tasks.Length);
+        if (result is null || result.Length != tasks.Length || !tasks.Zip(result, Confirmed).All(ok => ok))
+            throw new WatchFailure("IMDb 分组回读不完整，请逐条核对。", code: "batch");
+        return result;
+    }
+
+    private void StopWorker()
+    {
+        var child = worker;
+        worker = null;
+        if (child is null) return;
+        try { if (!child.HasExited) child.Kill(entireProcessTree: true); }
         catch (InvalidOperationException) { }
         catch (System.ComponentModel.Win32Exception) { }
-        finally { worker.Dispose(); }
+        finally { child.Dispose(); }
     }
+
+    public void Dispose() => StopWorker();
 }

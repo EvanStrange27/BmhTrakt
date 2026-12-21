@@ -131,7 +131,8 @@ internal sealed partial class TraktClient
 
     // Run under the same gate as playback and login. Preflight and read back
     // a single title, even after an ambiguous network failure or a restart.
-    public async Task<WatchReceipt> WriteWatchAsync(WatchOperation action, Func<bool> current, CancellationToken stop)
+    public async Task<WatchReceipt> WriteWatchAsync(WatchOperation action, Func<bool> current, CancellationToken stop,
+        bool fromQueue = false)
     {
         var media = action.Media;
         void Guard()
@@ -140,21 +141,23 @@ internal sealed partial class TraktClient
             if (!current()) throw new WatchFailure("同步模式或账号已变更。");
         }
         Guard();
-        if (action.AddWatch)
+        if (action.AddWatch && media.Kind == Kind.Season) throw new WatchFailure("整季必须按单集写入。");
+        if (action.AddWatch || fromQueue && media.Kind != Kind.Season)
         {
-            if (media.Kind == Kind.Season) throw new WatchFailure("整季必须按单集写入。");
             var path = $"sync/history/{media.Plural}/{media.Id}?limit=1";
             async Task<bool> Watched()
             {
                 var rows = await AuthedAsync(path, HttpMethod.Get, null, stop);
-                if (rows.ValueKind != JsonValueKind.Array) throw new WatchFailure("Trakt 未能核对已有记录。");
+                if (rows.ValueKind != JsonValueKind.Array) throw new WatchFailure("Trakt 未能核对已有记录。", code: "schema");
                 if (rows.GetArrayLength() == 0) return false;
                 if (rows[0].Prop(media.Plural[..^1]).Prop("ids").Number("trakt") != media.Id)
-                    throw new WatchFailure("Trakt 观看历史与目标不符。", false);
+                    throw new WatchFailure("Trakt 观看历史与目标不符。", false, "mapping");
                 return true;
             }
             if (!await Watched())
             {
+                if (!action.AddWatch)
+                    throw new WatchFailure("Trakt 已无这条观看记录，跳过评分。", false, "verify");
                 Guard();
                 var when = action.At ?? DateTimeOffset.UnixEpoch;
                 if (when > DateTimeOffset.UtcNow) when = DateTimeOffset.UtcNow;
@@ -162,9 +165,9 @@ internal sealed partial class TraktClient
                 var payload = new Dictionary<string, object> { [media.Plural] = new[] { row } };
                 var result = await AuthedAsync("sync/history", HttpMethod.Post, payload, stop);
                 if (result.Prop("added").Number(media.Plural) is not > 0)
-                    throw new WatchFailure("Trakt 观看记录待回读。", false);
+                    throw new WatchFailure("Trakt 观看记录待回读。", false, "verify");
                 if (store.CurrentAccount is { } account) store.RememberImportedWatch(account, media, when);
-                if (!await Watched()) throw new WatchFailure("Trakt 观看记录待回读。", false);
+                if (!await Watched()) throw new WatchFailure("Trakt 观看记录待回读。", false, "verify");
                 if (action.Rating.HasValue) await Task.Delay(1100, stop);
             }
         }
@@ -175,7 +178,7 @@ internal sealed partial class TraktClient
             var job = new SyncJob(media, "rating", rating, DateTimeOffset.UtcNow);
             await DeliverAsync(job, stop, current);
             if (!(await ReadPersonalScoresAsync(media.Kind, media.Plural, stop)).TryGetValue(media.Key, out int confirmed))
-                throw new WatchFailure("Trakt 评分待回读。", false);
+                throw new WatchFailure("Trakt 评分待回读。", false, "verify");
             score = confirmed;
         }
         return new(action.Id, true, score);

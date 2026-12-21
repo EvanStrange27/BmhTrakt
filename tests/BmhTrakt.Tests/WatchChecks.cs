@@ -74,6 +74,8 @@ internal static class WatchChecks
         EpisodeAlignment(check);
         await Pages(check);
         await Engine(check);
+        await Destinations(check);
+        WatchCandidateChecks.Run(check);
         await Login(check);
         await Restart(check);
         await CatalogOnly(check);
@@ -191,8 +193,15 @@ internal static class WatchChecks
         check(view.Rows.Count(row => WatchController.Matches(row,"review")) == 4 &&
             WatchEngine.Select(view, null, true).Length == 0, "a newly observed differently numbered series cannot silently sync");
         var one = view.Rows.First(r=>r.Review).Tasks.Single();
+        var review = WatchPlan.Build(view, RatingSite.Imdb, "review", null);
+        check(review.Tasks.Length == 4 && WatchPlan.Build(view, RatingSite.Imdb, "pending", null).Tasks.Length == 0 &&
+            WatchPlan.Build(view, RatingSite.Douban, "review", null).Tasks.Length == 0,
+            "a plan isolates inferred links by scope and target");
         check(WatchEngine.Select(view, [one.Key], false) is [{ Site: RatingSite.Imdb, Link.BySequence: true }],
             "only the reviewed target is accepted");
+        check(WatchPlan.Build(view, RatingSite.Imdb, "review", null).Digest != review.Digest &&
+            WatchPlan.Build(view, RatingSite.Imdb, "queued", null).Tasks.Single() == one,
+            "explicit confirmation moves only one link to the queue and invalidates the old plan");
         catalog.EpisodeIds[series] = new(Now.AddDays(-15), shifted);
         check(WatchPlanner.Build(snapshot, catalog, j).Rows.All(row => !row.Pending), "stale proposals expire");
         catalog.EpisodeIds[series] = new(Now, shifted);
@@ -264,11 +273,15 @@ internal static class WatchChecks
             check(mock.Writes.Count == 2 && partial.Rows.Single().Failure is not null &&
                 db.Load()!.Journal.Approved.Count == 1, "partial success checkpoints only the remaining site");
             mock.Fail = null;
+            mock.StopReading = true;
+            mock.TargetChecks.Clear();
             var resumed = await Run(approved: db.Load()!.Journal.Approved);
-            check(mock.Writes.Count == 3 && mock.Writes.Last().Site == RatingSite.Imdb && resumed.Rows.Single().Done,
-                "resume rechecks current data before writing only missing site");
+            check(mock.Writes.Count == 3 && mock.Writes.Last().Site == RatingSite.Imdb && resumed.Rows.Single().Done &&
+                mock.HistoryReads == 1 && mock.TargetChecks is [RatingSite.Imdb] && resumed.Snapshot.At == preview.Snapshot.At,
+                "resume checks only the missing destination even when the source is unavailable");
             await Run(approved: keys);
-            check(mock.Writes.Count == 3, "no repeated watches from a stale confirmation");
+            check(mock.Writes.Count == 3 && mock.TargetChecks.Count == 1, "a stale confirmation makes no network calls");
+            mock.StopReading = false;
             mock.Data = Empty();
             mock.Data.Imdb[Movie.Imdb!] = IMDb(Movie);
             var baseline = await Run();
@@ -289,9 +302,12 @@ internal static class WatchChecks
             try { await Run(approved: keys); } catch (WatchFailure) { blocked = true; }
             check(blocked && mock.Writes.Count == 5, "global preview mode prevents every watch write");
             live = true;
+            mock.Data = Empty();
+            mock.Data.Douban["1889243"] = Entry("1889243");
+            var exact = (await Run()).Rows.Single().Tasks.Single(t => t.Site == RatingSite.Imdb);
             mock.Data = mock.Data with { Accounts = Accounts with { Imdb = "other" } };
             blocked = false;
-            try { await Run(approved: keys); } catch (WatchFailure) { blocked = true; }
+            try { await Run(approved: [exact.Key]); } catch (WatchFailure) { blocked = true; }
             check(blocked && db.Profile is null && mock.Writes.Count == 5, "account change invalidates approval");
             var other = await Run();
             check(!other.Journal.Options.Automatic && other.Journal.Approved.Count == 0, "new identity has no inherited consent");
@@ -303,6 +319,63 @@ internal static class WatchChecks
             check(store.ImportRatingHistory(history, null, [Movie], null) == 0, "an imported watch is quiet");
             history.WatchedAt![Movie.Key] = at.AddHours(1);
             check(store.ImportRatingHistory(history, null, [Movie], null) == 1, "later rewatch is independent");
+        }
+        finally { dir.Delete(true); }
+    }
+
+    private static async Task Destinations(Action<bool, string> check)
+    {
+        var dir = Directory.CreateTempSubdirectory("watch-target-");
+        try
+        {
+            using var store = new LocalStore(Path.Combine(dir.FullName, "state.sqlite"));
+            store.SetAccount(Accounts.Trakt);
+            var mock = new Session { StopReading = true };
+            var engine = new WatchEngine(store, () => true, _ => mock);
+            var db = engine.Storage;
+            const string series = "tt0108778";
+            var season = new Media(Kind.Season, 91, "Sample", 2000, 89, 2);
+            var eps = Enumerable.Range(1, 25).Select(n => new Media(Kind.Episode, 100+n, "Sample",
+                2000, 89, 2, n, SeasonId: 91, Aired: Now.AddDays(n*7-500))).ToArray();
+            var catalog = new WatchCatalog();
+            catalog.Shows[89] = new(89, "Sample", series, true, [new(season, eps, 25)], Now);
+            catalog.EpisodeIds[series] = new(Now, eps.Select(e => new ExternalEpisode($"tt2000{e.Id}", 1,
+                e.Episode+8, DateOnly.FromDateTime(e.Aired!.Value.UtcDateTime))).ToArray());
+            foreach (var episode in eps) mock.Data.Trakt[episode.Key] = new(episode, Now, series);
+            db.Save(mock.Data);
+            db.Save(Accounts, catalog);
+            db.Activate(Accounts);
+            var plan = WatchPlan.Build(db.Load()!, RatingSite.Imdb, "review", null);
+            check(plan.Tasks.Length == eps.Length &&
+                WatchPlan.Build(db.Load()!, RatingSite.Imdb, "review", eps[0].Key).Tasks.Length == 1,
+                "selection is deterministic and can be restricted to one row");
+            mock.OnVerify = () => throw new WatchFailure("需登录", code: "login");
+            var blocked = await engine.RunAsync(false, plan.Tasks.Select(t => t.Key).ToHashSet(), true, _ => { }, default);
+            check(mock.Writes.Count == 0 && blocked.Journal.Interruptions["imdb"] == "login" && blocked.Rows.Count(r => r.Deferred) == 24 &&
+                blocked.Rows.Count(r => r.Failed) == 1 && db.Load()!.Journal.Approved.Count == 25,
+                "a failed identity check pauses only the targeted service and keeps every approval");
+            mock.OnVerify = null;
+            mock.TargetChecks.Clear();
+            mock.Data = mock.Data with { Accounts = Accounts with { Douban = "offline" } };
+            mock.Batch = async tasks =>
+            {
+                check(tasks.Length <= 10 && tasks.All(t => t.Rating is null && t.Site == RatingSite.Imdb),
+                    "only small IMDb watch-only batches are submitted");
+                if (mock.Writes.Count == 20)
+                {
+                    var checkpoint = db.Load()!;
+                    check(checkpoint.Snapshot.Imdb.Count == 20 && checkpoint.Journal.Approved.Count == 5,
+                        "durable progress commits receipts with the remaining approvals");
+                    throw new WatchFailure("batch unsupported", code: "batch");
+                }
+                return await Task.WhenAll(tasks.Select(mock.WriteAsync));
+            };
+            var complete = await engine.RunAsync(false, db.Load()!.Journal.Approved, true, _ => { }, default);
+            check(mock.Writes.Count == 25 && mock.HistoryReads == 0 && mock.TargetChecks is [RatingSite.Imdb] &&
+                !complete.Rows.Any(r => r.Pending) && complete.Rows.Count(r => r.Done) == 25 &&
+                db.Load()!.Snapshot.Imdb.Values.All(i => i.Parent == series && i.Season == 1) &&
+                complete.Journal.Approved.Count == 0 && complete.Journal.Errors.Count == 0 && complete.Journal.Interruptions.Count == 0,
+                "resume keeps the verified numbering, falls back safely and never checks another account");
         }
         finally { dir.Delete(true); }
     }
@@ -438,13 +511,16 @@ internal static class WatchChecks
             var resumed = engine.Configure(paused, paused.Journal.Options);
             check(!db.Load()!.Journal.Paused && resumed.Journal.Options.Automatic, "re-enabling a paused schedule resumes it");
             var task = resumed.Rows.Single().Tasks.Single(t => t.Site == RatingSite.Trakt);
-            mock.StopReading = true;
+            using var pause = new CancellationTokenSource();
+            mock.OnVerify = pause.Cancel;
             bool cancelled = false;
-            try { await Run([task.Key]); } catch (OperationCanceledException) { cancelled = true; }
+            try { await engine.RunAsync(false, [task.Key], true, _ => { }, pause.Token); }
+            catch (OperationCanceledException) { cancelled = true; }
             check(cancelled && db.Load()!.Journal.Approved.SetEquals([task.Key]) && mock.Writes.Count == 0,
                 "pause during preflight keeps exactly the approved operation");
-            mock.StopReading = false;
+            mock.OnVerify = null;
             mock.Data.Douban[source.Id] = source with { At = Now };
+            await Run();
             await Run([task.Key]);
             check(db.Load()!.Journal.Approved.Count == 0 && mock.Writes.Count == 0,
                 "Trakt import approval expires when the source date changed");
@@ -561,7 +637,25 @@ internal static class WatchChecks
         public Exception? IdentityError;
         public List<(WatchAccounts? Previous, RatingSite? Site)> Verifications = [];
         public void Dispose() { }
-        public void Bind(WatchAccounts profile) { }
+        private WatchAccounts? bound;
+        public List<RatingSite> TargetChecks = [];
+        public Action? OnVerify;
+        public Func<WatchOperation[], Task<WatchReceipt[]>>? Batch;
+        public Task<WatchReceipt[]> WriteWatchesAsync(WatchOperation[] tasks) =>
+            Batch?.Invoke(tasks) ?? throw new WatchFailure("batch unavailable", code: "batch");
+        public void Bind(WatchAccounts profile) => bound = profile;
+        public Task VerifyTargetAsync(RatingSite site)
+        {
+            TargetChecks.Add(site);
+            OnVerify?.Invoke();
+            if (bound is null || (site switch
+            {
+                RatingSite.Imdb => bound.Imdb != Data.Accounts.Imdb,
+                RatingSite.Trakt => bound.Trakt != Data.Accounts.Trakt,
+                _ => bound.Douban != Data.Accounts.Douban
+            })) throw new WatchFailure("账号不符", code: "account");
+            return Task.CompletedTask;
+        }
         public Task<WatchAccounts> IdentifyAsync(WatchAccounts? previous, RatingSite? changed)
         {
             Verifications.Add((previous, changed));
@@ -619,7 +713,14 @@ internal static class WatchChecks
             check(verified == (Accounts with { Trakt = "unit-test" }) && handler.HistoryPages == 0 && handler.Posts == 0,
                 "Trakt reauthorization checks the bound slug without contacting other providers or reading history");
             var task = new WatchOperation(Movie, RatingSite.Trakt, Movie.Key, true, Now, null, false, "");
-            await client.WriteWatchAsync(task, () => true, default);
+            session.Bind(verified);
+            runner.Live = true;
+            bool denied = false;
+            try { await session.WriteAsync(task); }
+            catch (WatchFailure e) when (e.Code == "account") { denied = true; }
+            check(denied && handler.Posts == 0, "a local account binding alone cannot authorize a write");
+            await session.VerifyTargetAsync(RatingSite.Trakt);
+            await session.WriteAsync(task);
             await client.WriteWatchAsync(task, () => true, default);
             check(handler.Posts == 1 && handler.At == Now, "Trakt preflight prevents duplicate plays and keeps the original date");
             handler.Bad = true;

@@ -61,6 +61,7 @@ internal sealed class WatchController
     private WatchView? view;
     private bool loaded;
     private bool noMatch;
+    private bool localRun;
     private DateTimeOffset retryAfter;
     private string? lastAttention;
 
@@ -227,9 +228,10 @@ internal sealed class WatchController
         using var active = CancellationTokenSource.CreateLinkedTokenSource(exit);
         work = active;
         noMatch = false;
+        localRun = requested is not null;
         Writing = automatic || requested is not null;
         Message = episodesOnly ? "正在用已有预览核对 IMDb 单集目录…" :
-            Writing ? "写入前重新核对三个账号和观看记录…" : "开始读取观看记录…";
+            requested is not null ? "正在从本地队列核对目标账号…" : "开始读取观看记录…";
         Error = null;
         Changed?.Invoke();
         try
@@ -244,12 +246,14 @@ internal sealed class WatchController
             });
             var result = await Task.Run(() => episodesOnly ? engine.ResolveEpisodesAsync(Report, active.Token) :
                 engine.RunAsync(automatic, requested, resolve, Report, active.Token, Preview));
-            var failures = result.Rows.Count(r => r.Failure is not null);
+            var failures = result.Rows.Count(r => Matches(r, "failed"));
+            var deferred = result.Rows.Count(r => Matches(r, "deferred"));
             var matches = result.Rows.Count(r => r.NeedsMatch && !r.Excluded);
-            Message = Writing ? $"本轮完成，仍有 {result.Rows.Count(r => r.Pending)} 行待同步，{failures} 行失败。" :
+            Message = Writing ? $"本轮结束，仍有 {result.Rows.Count(r => r.Pending)} 行待同步，{failures} 行失败，{deferred} 行待重试。" :
                 episodesOnly ? $"单集目录核对完成，{result.Rows.Count(r => r.Review)} 行需确认。未写入平台。" :
                 $"预览完成，{matches} 行待匹配。未向平台写入。";
-            if (result.Journal.CatalogWarning is string warning) Message += (episodesOnly ? " 上次全量扫描时，" : " ") + warning;
+            if (requested is null && result.Journal.CatalogWarning is string warning)
+                Message += (episodesOnly || !resolve ? " 上次全量扫描时，" : " ") + warning;
             view = result;
             loaded = true;
             if (automatic)
@@ -348,6 +352,20 @@ internal sealed class WatchController
         Changed?.Invoke();
     }
 
+    public void ConfirmCandidates(WatchView expected, WatchCandidate[] candidates)
+    {
+        if (Busy || expected != View) throw new WatchFailure("预览已变化，请重新核对匹配。");
+        view = engine.Update(expected, (j, catalog) =>
+        {
+            foreach (var candidate in candidates)
+            {
+                catalog.Confirmed[candidate.Link.Media.Key] = candidate.Link;
+                j.Log(candidate.Link.Media.Label, "已确认季度匹配 · " + candidate.Evidence);
+            }
+        });
+        Changed?.Invoke();
+    }
+
     public void Clear()
     {
         if (Busy) return;
@@ -362,7 +380,7 @@ internal sealed class WatchController
     public static bool Matches(WatchRow row, string? filter) => filter switch
     {
         "pending" => row.Pending, "review" => row.Review, "match" => row.NeedsMatch && !row.Excluded,
-        "failed" => row.Failure is not null && !row.Excluded, "excluded" => row.Excluded,
+        "failed" => row.Failed && !row.Excluded, "deferred" => row.Deferred && !row.Excluded, "excluded" => row.Excluded,
         "done" => row.Done, _ => true
     };
 
@@ -374,13 +392,15 @@ internal sealed class WatchController
         {
             busy = Busy, writing = Writing, restoring = Restoring, canRestore = CanRestore,
             message = Message, error = Error, scanned = v?.Snapshot.At,
-            warning = v?.Journal.CatalogWarning,
+            warning = localRun ? null : v?.Journal.CatalogWarning, scanWarning = v?.Journal.CatalogWarning,
+            interruptions = v?.Journal.Interruptions,
             fullScan = v?.Snapshot.FullAt, automatic = v?.Journal.Options.Automatic ?? false,
             paused = v?.Journal.Paused ?? false, next = v?.Journal.NextRun, ratings = v?.Journal.Options.Ratings ?? false,
             total = rows.Length, trakt = v?.Snapshot.Trakt.Count, imdb = v?.Snapshot.Imdb.Count, douban = v?.Snapshot.Douban.Count,
             pending = rows.Count(r => r.Pending), operations = rows.Where(r => r.Pending).Sum(r => r.Tasks.Count),
             done = rows.Count(r => r.Done), review = rows.Count(r => r.Review), unmatched = rows.Count(r => Matches(r, "match")),
-            failed = rows.Count(r => Matches(r, "failed")), excluded = rows.Count(r => r.Excluded),
+            failed = rows.Count(r => Matches(r, "failed")), deferred = rows.Count(r => Matches(r, "deferred")),
+            excluded = rows.Count(r => r.Excluded),
             queued = v?.Journal.Approved.Count ?? 0
         };
     }
@@ -400,11 +420,17 @@ internal sealed class WatchController
         };
     }
 
-    public IEnumerable<object> Items(string? filter, string? source = null, string? kind = null) =>
-        (View?.Rows ?? []).Where(row => Matches(row, filter) && InScope(row, source, kind)).Select(row => new
+    public IEnumerable<object> Items(string? filter, string? source = null, string? kind = null)
     {
-        row.Key, row.Title, row.Trakt, row.Imdb, row.Douban, row.At, row.TraktRating, row.ImdbRating, row.DoubanRating,
-        row.Pending, row.Review, row.Excluded, row.Issue, row.Failure, row.Scope,
-        actions = row.Excluded ? [] : row.Tasks.Select(job => job.Action).ToArray()
-    });
+        if (View is not { } current) return [];
+        return current.Rows.Where(row => Matches(row, filter) && InScope(row, source, kind)).Select(row => new
+        {
+            row.Key, row.Title, row.Trakt, row.Imdb, row.Douban, row.At, row.TraktRating, row.ImdbRating, row.DoubanRating,
+            row.Pending, row.Review, row.Excluded, row.Issue, row.Failure, row.Deferred, row.Scope, row.ImdbId, row.DoubanId,
+            targets = row.Excluded ? [] : row.Tasks.Select(t => new { site = t.Site.Name(), t.Id, t.AddWatch,
+                t.Rating, t.ManualReview, queued = current.Journal.Approved.Contains(t.Key),
+                failure = current.Journal.Errors.GetValueOrDefault(t.Key) }).ToArray(),
+            actions = row.Excluded ? [] : row.Tasks.Select(job => job.Action).ToArray()
+        });
+    }
 }

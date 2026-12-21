@@ -26,6 +26,8 @@ internal sealed class WatchStorage(LocalStore store)
     public void Save(WatchAccounts profile, WatchCatalog catalog) => store.SetJson(Key(profile, "catalog"), catalog);
     public void Save(WatchAccounts profile, WatchJournal journal) => store.SetJson(Key(profile, "journal"), journal);
     public void Save(WatchSnapshot data) => store.SetJson(Key(data.Accounts, "snapshot"), data);
+    public void SaveProgress(WatchSnapshot data, WatchJournal journal) =>
+        store.SaveWatchProgress(Key(data.Accounts, "snapshot"), data, Key(data.Accounts, "journal"), journal);
     public bool CanRestore => Profile is null && store.HasWatchSnapshots();
     public bool WasActive(WatchAccounts profile) => store.Get(Suspended) == profile.Key;
 
@@ -252,23 +254,18 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
     public async Task<WatchView> RunAsync(bool automatic, HashSet<string>? requested, bool resolve,
         Action<string> progress, CancellationToken stop, Action<WatchView>? preview = null)
     {
+        if (requested is not null)
+        {
+            if (automatic) throw new WatchFailure("自动同步不能附带手动选择。");
+            return await RunLocalAsync(requested, progress, stop, preview);
+        }
         var active = Storage.Profile;
-        var writing = automatic || requested is not null;
+        var writing = automatic;
         var oldJournal = active is null ? new WatchJournal() : Storage.Journal(active);
         if (writing && (active is null || !live())) throw new WatchFailure("请先完成扫描并启用实际同步。");
         if (automatic && (!oldJournal.Options.Automatic || oldJournal.Paused))
             throw new WatchFailure("跨平台自动同步已暂停。");
         var prior = active is null ? null : Storage.Snapshot(active);
-        if (requested is not null && active is not null && prior is not null)
-        {
-            var displayed = WatchPlanner.Build(prior, Storage.Catalog(active), oldJournal);
-            var visible = displayed.Rows.Where(r => r.Pending).SelectMany(row => row.Tasks).Select(t => t.Key);
-            requested = requested.Intersect(visible).ToHashSet();
-            oldJournal.Approved.UnionWith(requested);
-            Storage.Save(active, oldJournal);
-        }
-        // A manual confirmation always revalidates both the source and target
-        // lists, even if the preview was produced only a moment earlier.
         var quick = automatic && prior is not null && prior.FullAt > DateTimeOffset.UtcNow.AddDays(-1);
         using var session = connect(stop);
         // Scores are part of every read-only comparison. Publishing them is a
@@ -319,14 +316,6 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
             }
             stop.ThrowIfCancellationRequested();
             var view = WatchPlanner.Build(data, catalog, j);
-            var confirmed = view.Rows.Where(r => r.Pending).SelectMany(r => r.Tasks).Select(t => t.Key).ToHashSet();
-            if (requested is not null)
-                foreach (var key in requested.ToArray())
-                    if (!confirmed.Contains(key) && j.AfterWatch.TryGetValue(key, out var remainder) && confirmed.Contains(remainder))
-                    {
-                        requested.Remove(key);
-                        requested.Add(remainder);
-                    }
             ReconcileQueue(view);
             if (j.Errors.Count > 0) view = WatchPlanner.Build(data, catalog, j);
             if (!writing)
@@ -335,16 +324,13 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
                 return view;
             }
             var priorSignals = j.PriorSignals;
-            var tasks = Select(view, requested, automatic);
+            var tasks = Select(view, null, true);
             // History reads must be complete on all sites. A failure confined
             // to optional metadata should hold only that site's deliveries.
             // Keep the earlier baseline so unresolved new watches get another
             // chance, while successful receipts cannot be reimported.
             if (automatic && resolver.Warning is not null) j.PriorSignals = priorSignals;
-            if (requested is not null && requested.Except(tasks.Select(t => t.Key)).Any())
-                j.Log("写入前复查", "跳过记录或匹配已经变化的操作");
-            Storage.Save(profile, j);
-            await DeliverAsync(session, view, tasks, resolver.InterruptedSites.ToHashSet(), progress, stop);
+            await DeliverAsync(session, view, tasks, resolver.InterruptedSites.ToHashSet(), progress, stop, false, preview);
             return WatchPlanner.Build(data, catalog, j);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -356,17 +342,58 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
         finally
         {
             Storage.Save(profile, catalog);
-            Storage.Save(data);
             if (j.Options.Automatic) j.NextRun = DateTimeOffset.UtcNow.AddMinutes(j.Options.Minutes);
-            Storage.Save(profile, j);
+            Storage.SaveProgress(data, j);
         }
     }
 
+    private async Task<WatchView> RunLocalAsync(HashSet<string> requested, Action<string> progress,
+        CancellationToken stop, Action<WatchView>? preview)
+    {
+        if (!live() || Storage.Load() is not { } view) throw new WatchFailure("请先完成扫描并启用实际同步。");
+        var j = view.Journal;
+        var data = view.Snapshot;
+        ReconcileQueue(view);
+        var tasks = Select(view, requested, false);
+        if (tasks.Length != requested.Count) j.Log("本地复查", "跳过已完成或匹配发生变化的操作");
+        try
+        {
+            if (tasks.Length > 0)
+            {
+                using var session = connect(stop);
+                session.Bind(data.Accounts);
+                await DeliverAsync(session, view, tasks, [], progress, stop, true, preview);
+            }
+            var result = WatchPlanner.Build(data, view.Catalog, j);
+            ReconcileQueue(result);
+            return result;
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            j.Paused = true;
+            j.Log("已暂停", "已保留进度，可从本地继续未完成的操作");
+            throw;
+        }
+        finally { Storage.SaveProgress(data, j); }
+    }
+
     private async Task DeliverAsync(IWatchSession session, WatchView view, WatchOperation[] tasks,
-        HashSet<RatingSite> blocked, Action<string> progress, CancellationToken stop)
+        HashSet<RatingSite> blocked, Action<string> progress, CancellationToken stop, bool local,
+        Action<WatchView>? preview)
     {
         var j = view.Journal;
         var data = view.Snapshot;
+        var verified = new HashSet<RatingSite>();
+        foreach (var site in tasks.Select(t => t.Site).Distinct())
+            j.Interruptions.Remove(site.ToString().ToLowerInvariant());
+        foreach (var task in tasks)
+            if (task.RatingOnlyKey is { } remainder) j.AfterWatch[task.Key] = remainder;
+        // Persist all consent before the first network call. Uncommitted work
+        // can safely replay because each provider checks its target first.
+        Storage.Save(data.Accounts, j);
+        int pendingReceipts = 0;
+        bool batch = local;
+        long nextPreview = Environment.TickCount64 + 60000;
         for (int n = 0; n < tasks.Length; n++)
         {
             var task = tasks[n];
@@ -380,37 +407,83 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
             progress($"正在核对并同步 {n + 1} / {tasks.Length} · {task.Action}");
             try
             {
-                if (task.RatingOnlyKey is { } remainder)
+                if (local && !verified.Contains(task.Site))
                 {
-                    j.AfterWatch[task.Key] = remainder;
-                    Storage.Save(data.Accounts, j);
+                    await session.VerifyTargetAsync(task.Site);
+                    verified.Add(task.Site);
+                    stop.ThrowIfCancellationRequested();
+                    if (!live() || Storage.Profile != data.Accounts) throw new WatchFailure("账号或同步模式已变更，已停止写入。");
                 }
-                var receipt = await session.WriteAsync(task);
-                if (receipt.Id != task.Id || !receipt.Watched || task.Rating.HasValue && receipt.Rating is null)
-                    throw new WatchFailure("尚未回读到目标记录。", false);
-                ApplyReceipt(data, task, receipt);
-                j.Approved.Remove(task.Key);
-                j.AfterWatch.Remove(task.Key);
-                j.Errors.Remove(task.Key);
-                j.PriorSignals.Add(Signal(task));
-                if (receipt.Rating.HasValue) j.PriorSignals.Add("R" + Signal(task));
-                j.Log(task.Media.Label, task.Rating.HasValue && receipt.Rating != task.Rating ?
-                    task.Site.Name() + " 已看，保留已有评分" : task.Action);
+                int count = batch ? tasks.Skip(n).Take(10).TakeWhile(t =>
+                    t is { Site: RatingSite.Imdb, AddWatch: true, Rating: null }).Count() : 0;
+                WatchReceipt[]? receipts = null;
+                if (count > 1)
+                {
+                    try
+                    {
+                        receipts = await session.WriteWatchesAsync(tasks[n..(n + count)]);
+                        if (receipts.Length != count || receipts.Where((r, i) =>
+                            r is not { Watched: true } || r.Id != tasks[n + i].Id).Any())
+                            throw new WatchFailure("IMDb 批量回读不完整。", code: "batch");
+                    }
+                    catch (WatchFailure ex) when (ex.Code == "batch")
+                    {
+                        batch = false;
+                        receipts = null;
+                        progress("IMDb 批量结果未确认，改为逐项核对。");
+                    }
+                }
+                if (receipts is null)
+                {
+                    var receipt = await session.WriteAsync(task);
+                    if (receipt.Id != task.Id || !receipt.Watched || task.Rating.HasValue && receipt.Rating is null)
+                        throw new WatchFailure("尚未回读到目标记录。", false);
+                    receipts = [receipt];
+                }
+                for (int i = 0; i < receipts.Length; ++i)
+                {
+                    var done = tasks[n + i];
+                    var receipt = receipts[i];
+                    ApplyReceipt(data, done, receipt);
+                    j.Approved.Remove(done.Key);
+                    j.AfterWatch.Remove(done.Key);
+                    j.Errors.Remove(done.Key);
+                    j.PriorSignals.Add(Signal(done));
+                    if (receipt.Rating.HasValue) j.PriorSignals.Add("R" + Signal(done));
+                    j.Log(done.Media.Label, done.Rating.HasValue && receipt.Rating != done.Rating ?
+                        done.Site.Name() + " 已看，保留已有评分" : done.Action);
+                }
+                pendingReceipts += receipts.Length;
+                n += receipts.Length - 1;
             }
             catch (Exception e) when (!stop.IsCancellationRequested)
             {
-                if (e is WatchFailure { Halt: true } or HttpRequestException or OperationCanceledException) blocked.Add(task.Site);
+                if (local && !verified.Contains(task.Site) ||
+                    e is WatchFailure { Halt: true } or HttpRequestException or OperationCanceledException)
+                {
+                    blocked.Add(task.Site);
+                    j.Interruptions[task.Site.ToString().ToLowerInvariant()] = e is WatchFailure f ? f.Code : "other";
+                }
                 var message = ErrorText(e);
                 j.Errors[task.Key] = message;
                 j.Log(task.Media.Label, task.Action + " · " + message, true);
-                if (e is WatchFailure && message.Contains("账号", StringComparison.Ordinal))
+                if (e is WatchFailure { Code: "account" })
                 {
                     j.Paused = true;
+                    Storage.Detach();
                     throw;
                 }
             }
-            Storage.Save(data.Accounts, j);
-            if (n % 20 == 19) Storage.Save(data);
+            if (pendingReceipts >= 20 || blocked.Contains(task.Site))
+            {
+                Storage.SaveProgress(data, j);
+                pendingReceipts = 0;
+                if (preview is not null && Environment.TickCount64 >= nextPreview)
+                {
+                    nextPreview = Environment.TickCount64 + 60000;
+                    if (Storage.Load() is { } partial) preview(partial);
+                }
+            }
         }
     }
 
@@ -427,7 +500,8 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
         if (list.TryGetValue(job.Id, out var item))
             list[job.Id] = item with { Rating = receipt.Rating ?? item.Rating };
         else list[job.Id] = new(job.Id, m.Label, job.Site == RatingSite.Douban ? "entry" :
-            m.Kind == Kind.Movie ? "movie" : "episode", true, Rating: receipt.Rating);
+            m.Kind == Kind.Movie ? "movie" : "episode", true, Rating: receipt.Rating,
+            Parent: job.Link?.Series, Season: job.Link?.Title.Season, Episode: job.Link?.Title.Episode);
     }
 
     public static string ErrorText(Exception ex) => ex switch

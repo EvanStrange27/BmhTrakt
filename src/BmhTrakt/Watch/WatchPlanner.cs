@@ -23,7 +23,8 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
         planner.Seasons();
         planner.Individual();
         planner.Unmatched();
-        var sorted = planner.rows.OrderByDescending(row => row.Failure is not null).ThenByDescending(row => row.Pending)
+        var sorted = planner.rows.OrderByDescending(row => row.Failed).ThenByDescending(row => row.Deferred)
+            .ThenByDescending(row => row.Pending)
             .ThenByDescending(row => row.At).ThenBy(row => row.Title, StringComparer.Ordinal).ToArray();
         return new(snapshot, catalog, journal, sorted);
     }
@@ -56,6 +57,11 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
                 media[key] = media[key] with { Imdb = link.Title.Id };
                 episodeLinks[key] = link;
             }
+        }
+        foreach (var (ep, title, series) in WatchExtraEpisodes.Match(snapshot, catalog, journal, media))
+        {
+            media[ep.Key] = ep with { Imdb = title.Id };
+            episodeLinks[ep.Key] = new(series, title, true) { ByPosition = true };
         }
         // If a service reuses an ID, do not let a single watch fan out to both works.
         foreach (var group in media.Values.Where(m => m.Imdb is not null && m.Kind != Kind.Season)
@@ -247,7 +253,9 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
             if (row.ImdbRating.HasValue) signals.Add("RI:" + row.ImdbId);
             if (row.DoubanRating.HasValue) signals.Add("RD:" + row.DoubanId);
         }
-        var failed = row.Tasks.Select(task => journal.Errors.GetValueOrDefault(task.Key)).FirstOrDefault(s => s is not null);
+        // A paused target must not obscure a real error on another target for the same work.
+        var failed = row.Tasks.Select(task => journal.Errors.GetValueOrDefault(task.Key))
+            .OfType<string>().OrderBy(WatchRow.IsDeferred).FirstOrDefault();
         rows.Add(row with { Excluded = row.Excluded || row.Identities().Any(journal.Excluded.Contains), Failure = failed, Signals = signals.ToArray() });
     }
 

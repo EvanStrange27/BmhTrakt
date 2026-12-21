@@ -59,6 +59,15 @@ internal static class AgentChecks
             Run("watch_list", new { filter = "untrusted" }).Code == "invalid_arguments" &&
             Run("watch_scan", new { resolve = "true" }).Code == "invalid_arguments",
             "watch scans validate arguments and cannot authorize submission");
+        var plan = new string('a', 64);
+        check(Run("watch_plan", new { target = "imdb", scope = "queued" }).Code == "no_preview" &&
+            Run("watch_apply", new { target = "imdb", scope = "queued", mode = "live", plan }).Code == "mode_mismatch" &&
+            Run("watch_apply", new { target = "imdb", scope = "review", mode = "live" }).Code == "invalid_arguments" &&
+            Run("watch_apply", new { target = "all", scope = "pending", mode = "live", plan }).Code == "invalid_arguments" &&
+            Run("watch_apply", new { target = "imdb", scope = "queued", mode = "live", plan = "partial" }).Code == "invalid_arguments" &&
+            Run("watch_confirm", new { plan }).Code == "no_preview" &&
+            Run("watch_candidates").Code == "no_preview" && Run("watch_login", new { target = "all" }).Code == "invalid_arguments" &&
+            Run("watch_list", new { filter = "deferred" }).Ok, "watch submissions require a single destination, explicit plan and live mode");
     }
 
     private static async Task CheckUpdatesAsync(string root, Action<bool, string> check, CancellationToken stop)
