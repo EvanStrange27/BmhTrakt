@@ -2,18 +2,18 @@
 
 [简体中文](README.zh-CN.md) · [Download for Windows x64](https://github.com/EvanStrange27/BmhTrakt/releases/latest/download/BmhTrakt.Desktop-win-Setup.exe) · [Release notes and checksums](https://github.com/EvanStrange27/BmhTrakt/releases/latest)
 
-BmhTrakt reads **Recent Watching** (最近观看) in the NetEase BaoMiHua Windows client and syncs your watch history and resume progress to Trakt. After a movie, episode or season, a Windows notification opens a rating form. The tray app's interface is in Simplified Chinese.
+BmhTrakt compares and syncs watched titles across Douban, Trakt and IMDb. Mark a title on any of the three, review the differences and fill in missing watches. The app also syncs **Recent Watching** (最近观看) in the NetEase BaoMiHua Windows client with Trakt and offers rating reminders. The tray interface is in Simplified Chinese.
 
 ## Install and connect
 
 1. Run the Windows x64 installer linked above. Setup checks for the .NET 8 Desktop Runtime. The app targets Windows 10 build 19041 or later, including Windows 11. If you have a development copy running, exit it from the tray first.
 2. Find the purple double arrows in the notification area. Right-click and choose **检查连接与登录** (connections and sign-in). Register your own Trakt application, enter `http://127.0.0.1:17381/` as its redirect URI, paste its **Client ID** into BmhTrakt and select **登录 Trakt**. [Register a Trakt application](https://developer.trakt.tv/docs/create-an-app)
-3. To post to IMDb and Douban, install their local MCP servers and sign in from the same panel.
+3. To sync all three libraries or rate titles on IMDb and Douban, install their local MCP servers and sign in from the same panel. For watch history alone, proceed directly to **跨平台同步**.
 4. Open **最近观看** in BaoMiHua and choose **立即同步** (sync now) in the tray. Preview is on by default. Review the readings and resolve ambiguous titles under **待匹配条目** by supplying the correct Trakt title link. Enable **启用实际双向同步和评分通知** when ready. The first successful live scan establishes a baseline. Subsequent changes enter the sync queue.
 
 To start the app when you sign in to Windows, enable **开机启动** in the tray. To update, choose **检查更新**. The installed app checks this repository's stable GitHub Releases and asks before downloading and restarting. The download link above always points to the latest installer.
 
-### Set up IMDb and Douban ratings
+### Set up IMDb and Douban
 
 Install Git, Python 3.10 or newer, Node.js 22.13 or newer, and Microsoft Edge. Run these commands in PowerShell once on the Windows account that runs BmhTrakt.
 
@@ -27,6 +27,19 @@ npm.cmd install --prefix (Join-Path $mcpRoot 'Douban') `
 ```
 
 Restart BmhTrakt, then open **检查连接与登录**. Choose **登录 IMDb**, sign in in the dedicated Edge window, and return to confirm the session import. Choose **登录 豆瓣** to sign in in the separate browser window. Repeat sign-in when an account expires. Upgrading from the embedded browser version requires signing in again.
+
+## Sync watched titles across Douban, Trakt and IMDb
+
+1. Choose **跨平台同步 → 扫描全部记录** in the tray. The first scan reads all three libraries into a local preview. The counters show each site's distinct entries. Trakt movies and episodes count once each. Resolving identifiers can take time. The scan continues after you close the window. **暂停** stops it.
+2. Review **待同步** (pending) and **待匹配** (unmatched). Search by title or ID, select multiple rows with Ctrl or Shift, or use **排除** to exclude titles. Double-click to confirm a Trakt movie, season or episode link and its corresponding IMDb and Douban IDs. A row can have both unresolved destinations and ready operations. Confirming an ID only saves a local match.
+3. Enable live sync in **检查连接与登录** when ready. Choose **同步选中** for selected rows or **同步全部待处理** for all pending rows across all filters. Review the operations, uncheck destinations as needed and click **确认写入**. The app rereads all three accounts before writing, skips changed operations and checks each result. **继续未完成** reviews remaining work after a pause or failure.
+4. In **同步设置**, opt into **自动同步新增记录** to sync new watches since the latest scan. Automatic sync is off by default. The interval defaults to 60 minutes and accepts 1 to 10,080 minutes. The first scheduled check after 24 hours refreshes all lists. A new BaoMiHua watch sent to Trakt can trigger an earlier check. Existing differences require selection. Previously approved unfinished work can retry. Removals, rewatch counts and review text do not propagate.
+
+Movies use confirmed mappings, external IDs and a bundled Wikidata index. A title alone cannot establish a match. IMDb's [Watched history](https://help.imdb.com/article/imdb/new-features-updates/mark-as-watched-faq/GR2SD7Y4LZVNHUVH) can include ratings, reviews and check-ins. Episodes sync between Trakt and IMDb. Only a finished season with all regular episodes watched on either service can mark a corresponding season on Douban. A verified Douban season can supply its regular episodes. An IMDb series requires confirmation of each specific season.
+
+Trakt receives the source timestamp where available. Date-only Douban entries use noon in China, unknown dates use the Unix epoch and future times are capped at the time of submission. Trakt watches can affect resume progress and the watchlist. IMDb and Douban set their own mark dates. New Douban records default to private. Existing privacy, tags and comments are retained. Optional rating sync fills empty scores only when existing votes agree. Douban stars are doubled, and ten-point scores are halved and rounded up. Season votes never become episode votes.
+
+SQLite stores the local preview, mappings, exclusions, queue and last 500 log entries per account combination. Scan again after changing accounts. **同步设置 → 清除跨平台缓存** clears that combination's data and preferences. The IMDb and Douban adapters use the installed open-source clients and website interfaces. Expired sessions, rate limits or website changes may interrupt a scan. See [third-party notices](THIRD_PARTY_NOTICES.md) for the offline index and adapter dependencies.
 
 ## What becomes watched
 
@@ -69,6 +82,7 @@ Start the installed app once on version 1.4.0 or later. Run the following comman
 ```powershell
 $cli = "$env:LOCALAPPDATA\BmhTrakt\Agent\bmhtrakt-cli.exe"
 & $cli status
+& $cli watch status
 & $cli ratings list --limit 5
 & $cli update check
 ```
@@ -86,6 +100,7 @@ Use Windows x64 and the .NET 8 SDK. From a clean checkout, run the following in 
 ```powershell
 dotnet restore tests/BmhTrakt.Tests/BmhTrakt.Tests.csproj --locked-mode
 dotnet run -c Release --no-restore --project tests/BmhTrakt.Tests/BmhTrakt.Tests.csproj
+python tests/watch_adapters.py -v
 ./scripts/Build-Release.ps1
 ```
 

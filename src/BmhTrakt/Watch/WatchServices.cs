@@ -1,0 +1,180 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace BmhTrakt;
+
+internal sealed record WatchTitle(string Id, string Title, string Kind, bool Watched, DateTimeOffset? At = null,
+    int? Rating = null, int? Year = null, string? Original = null, string? Parent = null, string? Show = null,
+    int? Season = null, int? Episode = null, string? Other = null, int? Count = null)
+{
+    public string Label => Kind == "episode" && Show is not null ? $"{Show} · 第 {Season} 季第 {Episode} 集" :
+        Year is int year ? $"{Title}（{year}）" : Title;
+
+    public int? SeasonNumber()
+    {
+        var match = Regex.Match(Title, @"第\s*([零一二两三四五六七八九十百0-9]+)\s*季|\bSeason\s+([0-9]+)\b",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        return match.Success ? RecentCaption.Number(match.Groups[1].Value + match.Groups[2].Value) : null;
+    }
+}
+
+internal sealed record WatchPage(string Owner, int Total, WatchTitle[] Items, string? Cursor);
+internal sealed record WatchList(string Owner, Dictionary<string, WatchTitle> Items);
+internal sealed record WatchReceipt(string Id, bool Watched, int? Rating);
+
+internal sealed class WatchFailure(string message, bool halt = true) : Exception(message)
+{
+    public bool Halt { get; } = halt;
+}
+
+// One isolated, sequential adapter per service and operation. No access tokens,
+// cookies or free-form comments cross the JSON-lines boundary.
+internal sealed class WatchService(RatingSite site) : IDisposable
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private Process? worker;
+    private long nextRead;
+
+    private Process Start()
+    {
+        try
+        {
+            var start = McpProcess.WatchStartInfo(site);
+            start.StandardInputEncoding = start.StandardOutputEncoding = new UTF8Encoding(false);
+            var child = Process.Start(start) ?? throw new WatchFailure("无法启动" + site.Name() + "助手。");
+            child.BeginErrorReadLine();
+            return child;
+        }
+        catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            throw new WatchFailure($"无法启动 {site.Name()} 助手，请按使用说明安装本地 MCP 及运行环境。");
+        }
+    }
+
+    private async Task<T?> Request<T>(object command, CancellationToken stop) where T : class
+    {
+        stop.ThrowIfCancellationRequested();
+        var wait = nextRead - Environment.TickCount64;
+        if (wait > 0) await Task.Delay((int)wait, stop);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        timeout.CancelAfter(TimeSpan.FromSeconds(95));
+        try
+        {
+            var child = worker ??= Start();
+            await child.StandardInput.WriteLineAsync(JsonSerializer.Serialize(command, Json).AsMemory(), timeout.Token);
+            var line = await child.StandardOutput.ReadLineAsync(timeout.Token);
+            if (line is null) throw new WatchFailure($"{site.Name()} 助手已退出，请检查本地 MCP 版本。");
+            using var parsed = JsonDocument.Parse(line);
+            var root = parsed.RootElement;
+            if (root.Text("error") is { } code)
+            {
+                var reason = code switch
+                {
+                    "login" => "请重新登录。",
+                    "account" => "账号已变更，请重新扫描。",
+                    "partial" => "分页不完整，保留上次结果。",
+                    "limit" => "访问受限，请稍后再试或完成登录验证。",
+                    "missing" or "mapping" => "条目标识或类型不符，请核对匹配。",
+                    "verify" => "写入尚未确认，下次先回读。",
+                    "schema" => "返回格式变化，已暂停。",
+                    _ => "连接失败，请稍后再试。"
+                };
+                throw new WatchFailure(site.Name() + " · " + reason, code is not ("missing" or "mapping" or "verify"));
+            }
+            return root.GetProperty("data").Deserialize<T>(Json);
+        }
+        catch (OperationCanceledException) when (!stop.IsCancellationRequested)
+        { throw new WatchFailure(site.Name() + " 连接超时，请稍后重新扫描。"); }
+        catch (Exception ex) when (ex is IOException or JsonException or KeyNotFoundException)
+        { throw new WatchFailure(site.Name() + " 返回不完整，请检查本地助手。"); }
+        finally { nextRead = Environment.TickCount64 + (site == RatingSite.Douban ? 1050 : 350); }
+    }
+
+    internal async Task<WatchList> ReadHistoryAsync(WatchList? previous, Action<string> progress, CancellationToken stop)
+    {
+        return await CollectAsync(site, previous, async (cursor, account) =>
+        {
+            var page = await Request<WatchPage>(new { op = "history", cursor, limit = 100, owner = account }, stop);
+            return page ?? throw new WatchFailure("未返回观看记录。");
+        }, progress);
+    }
+
+    // Only reuse an old tail when its overlap and total prove that the new prefix
+    // fits. Deletions, changed ordering, or missing pages force a complete read.
+    internal static async Task<WatchList> CollectAsync(RatingSite site, WatchList? previous,
+        Func<string?, string?, Task<WatchPage>> read, Action<string> progress)
+    {
+        var items = new Dictionary<string, WatchTitle>();
+        var cursors = new HashSet<string>();
+        string? cursor = null, owner = null;
+        int? total = null;
+        var bad = new WatchFailure(site.Name() + " 分页不完整或读取时发生变化，请重新扫描。");
+        do
+        {
+            var page = await read(cursor, owner);
+            owner ??= page.Owner;
+            total ??= page.Total;
+            if (string.IsNullOrWhiteSpace(owner) || owner != page.Owner || total != page.Total || total < 0 ||
+                page.Items is null || (page.Items.Length == 0 && total != 0)) throw bad;
+            foreach (var item in page.Items)
+            {
+                bool ok = site == RatingSite.Imdb ? RatingSites.ImdbTitle(item.Id) is not null :
+                    !string.IsNullOrEmpty(item.Id) && item.Id.All(char.IsAsciiDigit);
+                if (!ok || !item.Watched || string.IsNullOrWhiteSpace(item.Title) ||
+                    item.Rating is int rating && (rating < 1 || rating > site.Stars(10)) ||
+                    !items.TryAdd(item.Id, item)) throw bad;
+            }
+            progress($"{site.Name()} · 已读取 {items.Count} / {total}");
+            cursor = page.Cursor;
+            if (cursor is null) break;
+            if (items.Count >= total || !cursors.Add(cursor) || cursor.Length == 0) throw bad;
+            if (previous is not null && previous.Owner == owner && page.Items.Length >= 5 &&
+                page.Items.TakeLast(5).All(t => previous.Items.ContainsKey(t.Id)) &&
+                previous.Items.Count + items.Keys.Count(k => !previous.Items.ContainsKey(k)) == total)
+            {
+                foreach (var old in previous.Items.Values) items.TryAdd(old.Id, old);
+                break;
+            }
+        } while (true);
+        if (items.Count != total) throw bad;
+        return new(owner!, items);
+    }
+
+    public Task<WatchTitle?> DetailAsync(string id, string owner, CancellationToken stop) =>
+        Request<WatchTitle>(new { op = site == RatingSite.Douban ? "detail" : "read", id, owner }, stop);
+
+    public Task<WatchTitle?> SearchDoubanAsync(string imdb, string owner, CancellationToken stop) =>
+        Request<WatchTitle>(new { op = "search", imdb, owner }, stop);
+
+    public async Task<WatchReceipt> WriteAsync(WatchOperation task, string owner, CancellationToken stop)
+    {
+        var result = await Request<WatchReceipt>(new
+        {
+            op = "write", id = task.Id, owner, rating = task.Rating, @private = task.Private, add = task.AddWatch,
+            kind = task.Media.Kind switch { Kind.Episode => "episode", Kind.Season => "series", _ => "movie" },
+            expected = task.ExpectedImdb, count = task.ExpectedCount
+        }, stop);
+        if (result is null || result.Id != task.Id || !result.Watched ||
+            task.Rating.HasValue && !result.Rating.HasValue ||
+            result.Rating is int score && (score < 1 || score > site.Stars(10)))
+            throw new WatchFailure(site.Name() + " 未确认写入，请重新扫描。", false);
+        return result;
+    }
+
+    public void Dispose()
+    {
+        if (worker is null) return;
+        try { if (!worker.HasExited) worker.Kill(entireProcessTree: true); }
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { }
+        finally { worker.Dispose(); }
+    }
+}

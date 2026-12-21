@@ -1,6 +1,9 @@
 * text=auto
 *.cs text eol=lf
 *.js text eol=lf
+*.mjs text eol=lf
+*.py text eol=lf
+*.gz binary
 *.md text eol=lf
 *.yml text eol=lf
 *.ps1 text eol=lf

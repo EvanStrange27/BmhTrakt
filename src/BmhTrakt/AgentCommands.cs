@@ -16,7 +16,7 @@ internal sealed partial class TrayApp
     private bool updating;
     private int? downloadPercent;
     private static string RunningVersion => typeof(TrayApp).Assembly.GetName().Version!.ToString(3);
-    private bool CannotExit => runner.IsBusy || checking || authorizing || mcpSignIns.Count != 0 ||
+    private bool CannotExit => runner.IsBusy || watch.Busy || checking || authorizing || mcpSignIns.Count != 0 ||
         imdbMcpGate.CurrentCount == 0 || doubanMcpGate.CurrentCount == 0 || Windows.OfType<Window>().Any(w => w.IsVisible);
 
     private void StartAgentServer()
@@ -33,7 +33,7 @@ internal sealed partial class TrayApp
         running = true, pid = Environment.ProcessId, version = RunningVersion,
         build = typeof(TrayApp).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
         installed = Installed, mode = runner.Live ? "live" : "preview",
-        syncing = runner.IsBusy, action = agentAction, updating, downloadPercent,
+        syncing = runner.IsBusy, crossSyncing = watch.Busy, action = agentAction, updating, downloadPercent,
         canExit = !CannotExit && !updating && !agentExiting && agentAction is null,
         schedule = new { enabled = store.Get("scan_enabled") != "0", minutes = scanMinutes },
         pending = new { ratings = store.ReadPendingRatings(DateTimeOffset.UtcNow).Count,
@@ -48,6 +48,8 @@ internal sealed partial class TrayApp
         var name = request.Command;
         if (name == "status") return Reply.Success(StatusData());
         if (name == "services") return ServiceReport();
+        if (name == "watch_status") return Reply.Success(watch.Status());
+        if (name == "watch_list") return Page(request, watch.Items(request.Text("filter")));
         if (name == "sync_last")
         {
             var report = runner.LastManual;
@@ -85,6 +87,10 @@ internal sealed partial class TrayApp
                     if (checking || authorizing || mcpSignIns.Count > 0) return Busy();
                     await CheckServicesAsync();
                     return ServiceReport();
+                case "watch_scan":
+                    if (watch.Busy || authorizing || mcpSignIns.Count > 0) return Busy();
+                    watch.Start(resolve: !request.Arguments.TryGetValue("resolve", out var resolve) || resolve.GetBoolean());
+                    return Reply.Success(watch.Status(), "started", "后台只读扫描已启动，请通过 watch status 查看结果。");
                 case "ratings_check":
                     return await CheckRatingAsync(request.Text("key")!);
                 case "matches_set":
@@ -112,6 +118,7 @@ internal sealed partial class TrayApp
                         case "matches": ShowMatches(); break;
                         case "about": ShowAbout(); break;
                         case "ratings": ShowInbox(); break;
+                        case "watch": ShowWatchWindow(); break;
                         case "rating":
                             if (FindPending(request.Text("key")!) is not { } draft) return MissingRating();
                             OpenRating(draft);

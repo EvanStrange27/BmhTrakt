@@ -111,17 +111,26 @@ internal sealed partial class TraktClient
             ids.Text("imdb"), EpisodeType: item.Text("episode_type"));
     }
 
-    private async Task ReadSyncPagesAsync(string path, Action<JsonElement> read, CancellationToken stop)
+    private async Task ReadSyncPagesAsync(string path, Action<JsonElement> read, CancellationToken stop,
+        Action<int>? progress = null)
     {
         const int requestedLimit = 250;
         var separator = path.Contains('?') ? '&' : '?';
-        int? last = null;
+        int? last = null, expected = null;
+        int received = 0;
         for (int page = 1; ; page++)
         {
             int limit = requestedLimit;
             var rows = await AuthedAsync($"{path}{separator}page={page}&limit={requestedLimit}", HttpMethod.Get,
                 null, stop, response =>
                 {
+                    if (response.Headers.TryGetValues("X-Pagination-Item-Count", out var totals))
+                    {
+                        if (!int.TryParse(totals.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out int total) ||
+                            expected.HasValue && expected != total)
+                            throw new InvalidDataException("Trakt 记录总数已变化，请重新扫描。");
+                        expected = total;
+                    }
                     if (response.Headers.TryGetValues("X-Pagination-Page-Count", out var pages))
                     {
                         if (!int.TryParse(pages.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out int count) ||
@@ -137,8 +146,16 @@ internal sealed partial class TraktClient
             if (last is > 1 && rows.GetArrayLength() == 0)
                 throw new InvalidDataException("Trakt 未返回完整列表，请重新核对。");
             foreach (var row in rows.EnumerateArray()) read(row);
+            received += rows.GetArrayLength();
+            progress?.Invoke(received);
+            if (page > 10000 || expected.HasValue && received > expected)
+                throw new InvalidDataException("Trakt 返回的分页数量超出预期。");
             if (rows.GetArrayLength() == 0 || (last is > 0 ? page >= last : last is null && rows.GetArrayLength() < limit))
+            {
+                if (expected.HasValue && received != expected)
+                    throw new InvalidDataException("Trakt 未返回完整的记录。");
                 return;
+            }
         }
     }
 }

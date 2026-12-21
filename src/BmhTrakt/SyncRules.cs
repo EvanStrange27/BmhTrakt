@@ -94,7 +94,7 @@ internal static partial class RecentCaption
     private static double Seconds(string clock) => clock.Split(':').Aggregate(0d,
         (seconds, part) => seconds * 60 + int.Parse(part, CultureInfo.InvariantCulture));
 
-    private static int? Number(string value)
+    internal static int? Number(string value)
     {
         if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var number)) return number;
         if (value.Length == 0) return null;

@@ -2,18 +2,18 @@
 
 [English](README.md) · [下载 Windows x64 安装包](https://github.com/EvanStrange27/BmhTrakt/releases/latest/download/BmhTrakt.Desktop-win-Setup.exe) · [版本说明与校验值](https://github.com/EvanStrange27/BmhTrakt/releases/latest)
 
-BmhTrakt 从网易爆米花 Windows 客户端的**最近观看**读取进度，同步到 Trakt 的观看历史和续播记录。看完电影、单集或一季后，可以从 Windows 通知打开评分窗口，选一次星级，提交到对应平台。
+BmhTrakt 在豆瓣、Trakt 和 IMDb 之间同步已看记录。你可以从任一平台开始标记，先预览差异，再补齐其他平台。它也能读取网易爆米花 Windows 客户端的**最近观看**，与 Trakt 同步进度，并在看完后提供评分通知。
 
 ## 安装与首次同步
 
 1. 运行上方的 Windows x64 安装包。支持 Windows 10 19041 及以上版本和 Windows 11。安装程序会检查 .NET 8 桌面运行时。如果旧开发版还在运行，先从托盘退出。
 2. 在通知区域找到紫色双向箭头，右键打开**检查连接与登录**。在 Trakt 注册自己的应用，将回调地址填为 `http://127.0.0.1:17381/`。把 **Client ID** 粘贴到本应用，点击**登录 Trakt**完成授权。[注册 Trakt 应用](https://developer.trakt.tv/docs/create-an-app)
-3. 要向 IMDb 和豆瓣发布评分，先安装本地 MCP 服务，再在同一面板登录。
+3. 要同步三端观看记录或发布评分，先安装下方的两个本地 MCP 服务，再在同一面板登录。只使用三端同步时，可直接打开托盘的**跨平台同步**。
 4. 打开爆米花的**最近观看**，在托盘点击**立即同步**。默认先预览。遇到同名或匹配不确定的条目，可在**待匹配条目**填写正确的 Trakt 链接。核对后打开**启用实际双向同步和评分通知**。首次成功的实际读取建立基线，后续变化进入同步队列。
 
 需要登录 Windows 后自动运行时，在托盘勾选**开机启动**。更新时点击托盘的**检查更新**，确认下载后可立即重启，也可以留到下次启动。仓库首页的下载链接始终指向最新稳定版。
 
-### 配置 IMDb 和豆瓣评分
+### 配置 IMDb 和豆瓣
 
 在运行 BmhTrakt 的 Windows 账号安装 Git、Python 3.10 或更新版本、Node.js 22.13 或更新版本及 Microsoft Edge。打开 PowerShell 执行一次。
 
@@ -27,6 +27,22 @@ npm.cmd install --prefix (Join-Path $mcpRoot 'Douban') `
 ```
 
 重新打开 BmhTrakt，进入**检查连接与登录**。点击**登录 IMDb**，在独立 Edge 窗口登录，返回应用确认导入会话。点击**登录 豆瓣**后，在打开的浏览器窗口完成登录。会话到期时重复登录。从内置网页版本升级后也需要重新登录一次。
+
+## 在豆瓣、Trakt 和 IMDb 之间同步
+
+1. 右键托盘图标，选择**跨平台同步 → 扫描全部记录**。首次读取三端历史并在本机保存预览。三个数字分别是去重后的 Trakt 电影和单集、IMDb 已看、豆瓣看过的条目数。匹配时可以查看阶段性结果，首次补齐编号可能需要较长时间。关闭窗口后仍会继续，点**暂停**可中断。
+2. 在**待同步**里查看各平台的标记、个人评分和准备执行的操作。可按片名或编号搜索，用 Ctrl/Shift 多选，**排除**不想同步的条目。**待匹配**中双击作品，可用 Trakt 官方电影、季度或单集链接、IMDb 编号和豆瓣条目链接校对。单独保存匹配不会提交观看记录。一行可以同时有已匹配的操作和待确认的目标。
+3. 在**检查连接与登录**启用实际同步后，选择**同步选中**或**同步全部待处理**。后者包含所有未排除的待处理项，不受当前搜索或筛选限制。核对列表，按需取消某个目标平台，点击**确认写入**。应用会重新读取三端、跳过变化的操作并逐项回读。暂停或失败后可用**继续未完成**复查剩余任务。
+4. 在**同步设置**中可单独开启**自动同步新增记录**，默认关闭。以最近一次扫描为起点，每 60 分钟检查新增记录，间隔可改为 1 至 10080 分钟。托盘运行时在距上次全量读取满一天后的下一次检查重新全量读取。爆米花新增已看上传到 Trakt 后也会触发检查。历史差异仍需手动选择，已确认但未完成的操作会重试。不会联动撤销已看、重复累加观看次数或同步短评。
+
+| 记录 | 处理方式 |
+| --- | --- |
+| 电影 | 优先使用确认过的对应关系、IMDb 编号和本地 Wikidata 索引。不会仅凭同名自动合并。IMDb 读取 [Watched](https://help.imdb.com/article/imdb/new-features-updates/mark-as-watched-faq/GR2SD7Y4LZVNHUVH)，其中可能包含源于评分、评论和签到的记录。 |
+| 剧集 | 单集在 Trakt 与 IMDb 之间同步。确认一季已播完且任一端看齐全部正片后，才向豆瓣标记该季。豆瓣的一季可展开为正片单集，不包含特别篇。IMDb 整剧标记要逐季确认，不能从一个整剧标记推断所有季都看过。 |
+| 时间 | 优先保留来源时间。豆瓣只有日期时按北京时间中午处理。写到 Trakt 时未知日期使用 Unix 纪元，未来时间截到当前时间。IMDb 和豆瓣以平台实际标记时间为准。Trakt 的已看记录可能改变续播和想看列表。 |
+| 评分与隐私 | 默认只补已看。可选择补齐空缺评分，保留已评分值，冲突不补分。豆瓣星级乘二，十分制转豆瓣时折半向上取整。整季评分不分摊到单集。豆瓣新建记录默认仅自己可见，已有记录保留隐私、标签和短评。 |
+
+三端记录、手工匹配、排除、任务和最近 500 条操作日志按账号组合保存在本机 SQLite 中。切换账号后重新扫描并确认。**同步设置 → 清除跨平台缓存**只清除当前组合的这些记录和配置。IMDb 与豆瓣依赖已安装的开源客户端及网站接口，登录失效、限流或网站变更时需重新登录或稍后再试。公开编号索引的来源与更新方式见[第三方说明](THIRD_PARTY_NOTICES.md)。
 
 ## 怎样判断已看完
 
@@ -73,6 +89,7 @@ npm.cmd install --prefix (Join-Path $mcpRoot 'Douban') `
 ```powershell
 $cli = "$env:LOCALAPPDATA\BmhTrakt\Agent\bmhtrakt-cli.exe"
 & $cli status
+& $cli watch status
 & $cli ratings list --limit 5
 & $cli update check
 ```
@@ -90,6 +107,7 @@ $cli = "$env:LOCALAPPDATA\BmhTrakt\Agent\bmhtrakt-cli.exe"
 ```powershell
 dotnet restore tests/BmhTrakt.Tests/BmhTrakt.Tests.csproj --locked-mode
 dotnet run -c Release --no-restore --project tests/BmhTrakt.Tests/BmhTrakt.Tests.csproj
+python tests/watch_adapters.py -v
 ./scripts/Build-Release.ps1
 ```
 

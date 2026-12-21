@@ -1,0 +1,299 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Threading;
+using Microsoft.Windows.AppNotifications.Builder;
+
+namespace BmhTrakt;
+
+internal sealed partial class TrayApp
+{
+    private readonly WatchController watch;
+    private DispatcherTimer? watchTimer;
+    private WatchWindow? watchWindow;
+
+    private void ShowWatchWindow()
+    {
+        if (watchWindow is null)
+        {
+            watchWindow = new WatchWindow(watch, () => ShowPanel(true));
+            watchWindow.Closed += (_, _) => watchWindow = null;
+        }
+        if (watchWindow.WindowState == WindowState.Minimized) watchWindow.WindowState = WindowState.Normal;
+        watchWindow.Show();
+        watchWindow.Activate();
+    }
+
+    private void StartWatchTimer()
+    {
+        watchTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
+        watchTimer.Tick += (_, _) =>
+        {
+            if (!stopping && !agentExiting && !updating && !authorizing && mcpSignIns.Count == 0) watch.CheckDue();
+        };
+        watchTimer.Start();
+        watch.Attention += reason =>
+        {
+            if (stopping || watchWindow?.IsVisible == true) return;
+            var notification = new AppNotificationBuilder().AddArgument("action", "watch")
+                .AddText("跨平台同步").AddText(reason).BuildNotification();
+            notification.Tag = "watch";
+            notification.Group = "cross";
+            TryShowNotification(notification);
+        };
+    }
+}
+
+// UI, tray timers and MCP share this coordinator on the dispatcher. Network
+// operations run off the UI thread with a separate view of the persisted data.
+internal sealed class WatchController
+{
+    private readonly WatchEngine engine;
+    private readonly Func<bool> live;
+    private readonly CancellationToken exit;
+    private readonly Action<Action> dispatch;
+    private CancellationTokenSource? work;
+    private Task running = Task.CompletedTask;
+    private WatchView? view;
+    private bool loaded;
+    private DateTimeOffset retryAfter;
+    private string? lastAttention;
+
+    public WatchController(LocalStore store, SyncRunner runner, TraktClient trakt, Func<RatingSite, SemaphoreSlim> gate,
+        CancellationToken exit)
+    {
+        this.exit = exit;
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        dispatch = action => dispatcher.BeginInvoke(action);
+        live = () => runner.Live;
+        engine = new(store, live, token => new WatchSession(store, runner, trakt, gate, Report, token));
+    }
+
+    public bool Busy => work is not null;
+    public bool Writing { get; private set; }
+    public bool Live => live();
+    public string Message { get; private set; } = "";
+    public string? Error { get; private set; }
+    public event Action? Changed;
+    public event Action? Progress;
+    public event Action<string>? Attention;
+
+    public WatchView? View
+    {
+        get
+        {
+            if (!loaded || view is not null && engine.Storage.Profile != view.Snapshot.Accounts)
+            {
+                view = engine.Storage.Load();
+                loaded = true;
+            }
+            return view;
+        }
+    }
+
+    public Task WaitAsync() => running;
+    public void Cancel() => work?.Cancel();
+    public void ModeChanged() { if (!Live && Writing) Cancel(); Changed?.Invoke(); }
+
+    public async Task DetachAsync()
+    {
+        Cancel();
+        await WaitAsync();
+        engine.Storage.Detach();
+        view = null;
+        Message = "账号配置已变化，请重新扫描。";
+        Changed?.Invoke();
+    }
+
+    private void Report(string message)
+    {
+        var origin = work;
+        dispatch(() =>
+        {
+            if (origin is null || work != origin) return;
+            Message = message;
+            Progress?.Invoke();
+        });
+    }
+
+    public void CheckDue(bool early = false)
+    {
+        if (exit.IsCancellationRequested || Busy || !Live || DateTimeOffset.UtcNow < retryAfter ||
+            engine.Storage.Profile is not { } profile) return;
+        var journal = engine.Storage.Journal(profile);
+        if (journal.Paused || !journal.Options.Automatic || !early && journal.NextRun > DateTimeOffset.UtcNow) return;
+        Start(automatic: true);
+    }
+
+    public void Start(bool automatic = false, HashSet<string>? requested = null, bool resolve = true)
+    {
+        if (Busy || exit.IsCancellationRequested) return;
+        running = RunAsync(automatic, requested, resolve);
+    }
+
+    private async Task RunAsync(bool automatic, HashSet<string>? requested, bool resolve)
+    {
+        using var active = CancellationTokenSource.CreateLinkedTokenSource(exit);
+        work = active;
+        Writing = automatic || requested is not null;
+        Message = Writing ? "写入前重新核对三个账号和观看记录…" : "开始读取观看记录…";
+        Error = null;
+        Changed?.Invoke();
+        try
+        {
+            var previous = View;
+            void Preview(WatchView partial) => dispatch(() =>
+            {
+                if (work != active || active.IsCancellationRequested) return;
+                view = partial;
+                loaded = true;
+                Changed?.Invoke();
+            });
+            var result = await Task.Run(() => engine.RunAsync(automatic, requested, resolve, Report, active.Token, Preview));
+            var failures = result.Rows.Count(r => r.Failure is not null);
+            var matches = result.Rows.Count(r => r.NeedsMatch && !r.Excluded);
+            Message = Writing ? $"本轮完成，仍有 {result.Rows.Count(r => r.Pending)} 行待同步，{failures} 行失败。" :
+                $"预览完成，{matches} 行待匹配。未向平台写入。";
+            if (result.Journal.CatalogWarning is string warning) Message += " " + warning;
+            view = result;
+            loaded = true;
+            if (automatic)
+            {
+                if (failures > 0) Notify($"{failures} 行操作未完成，点此查看并重试。");
+                else if (matches > (previous?.Rows.Count(r => r.NeedsMatch && !r.Excluded) ?? 0))
+                    Notify("发现需要确认的条目，请打开待匹配列表。");
+                else lastAttention = null;
+            }
+        }
+        catch (OperationCanceledException) when (active.IsCancellationRequested)
+        {
+            loaded = false;
+            Message = "已暂停，已完成的操作和匹配已保留。";
+            if (Writing && engine.Storage.Profile is { } profile)
+            {
+                var journal = engine.Storage.Journal(profile);
+                journal.Paused = true;
+                engine.Storage.Save(profile, journal);
+            }
+        }
+        catch (Exception ex)
+        {
+            loaded = false;
+            Message = Error = WatchEngine.ErrorText(ex);
+            if (automatic)
+            {
+                retryAfter = DateTimeOffset.UtcNow.AddMinutes(15);
+                Notify(Message);
+            }
+        }
+        finally
+        {
+            Writing = false;
+            work = null;
+            Changed?.Invoke();
+        }
+    }
+
+    private void Notify(string reason)
+    {
+        if (reason != lastAttention) Attention?.Invoke(reason);
+        lastAttention = reason;
+    }
+
+    public void Configure(WatchOptions options)
+    {
+        if (Busy || View is not { } data) return;
+        view = engine.Configure(data, options);
+        Changed?.Invoke();
+    }
+
+    public void Exclude(WatchRow[] selection, bool excluded)
+    {
+        if (Busy || View is not { } data) return;
+        view = engine.Update(data, (j, _) =>
+        {
+            var keys = selection.SelectMany(row => row.Identities());
+            if (excluded) j.Excluded.UnionWith(keys);
+            else j.Excluded.ExceptWith(keys);
+        });
+        Changed?.Invoke();
+    }
+
+    public async Task<WatchMapping> ValidateAsync(WatchRow row, WatchMappingInput input)
+    {
+        if (Busy || View is not { } data) throw new WatchFailure("请等待当前操作完成。");
+        using var active = CancellationTokenSource.CreateLinkedTokenSource(exit);
+        work = active;
+        Changed?.Invoke();
+        try
+        {
+            var validation = Task.Run(() => engine.ValidateAsync(data, row, input, active.Token));
+            running = validation.ContinueWith(_ => { }, TaskScheduler.Default);
+            return await validation;
+        }
+        finally { work = null; Changed?.Invoke(); }
+    }
+
+    public void Confirm(WatchView expected, WatchMapping match)
+    {
+        if (Busy || expected != View) throw new WatchFailure("预览已变化，请重新匹配。");
+        view = engine.Confirm(expected, match);
+        Changed?.Invoke();
+    }
+
+    public void Forget(WatchRow row)
+    {
+        if (Busy || View is not { } data) return;
+        view = engine.Update(data, (_, catalog) =>
+        {
+            catalog.Confirmed.Remove(row.Key);
+            catalog.IgnoredDrafts.Add(row.Key);
+        });
+        Changed?.Invoke();
+    }
+
+    public void Clear()
+    {
+        if (Busy) return;
+        engine.Storage.Clear();
+        view = null;
+        Error = null;
+        Message = "已清除当前三个账号的跨平台缓存。";
+        Changed?.Invoke();
+    }
+
+    public static bool Matches(WatchRow row, string? filter) => filter switch
+    {
+        "pending" => row.Pending, "match" => row.NeedsMatch && !row.Excluded,
+        "failed" => row.Failure is not null && !row.Excluded, "excluded" => row.Excluded,
+        "done" => row.Done, _ => true
+    };
+
+    public object Status()
+    {
+        var v = View;
+        var rows = v?.Rows ?? [];
+        return new
+        {
+            busy = Busy, writing = Writing, message = Message, error = Error, scanned = v?.Snapshot.At,
+            warning = v?.Journal.CatalogWarning,
+            fullScan = v?.Snapshot.FullAt, automatic = v?.Journal.Options.Automatic ?? false,
+            paused = v?.Journal.Paused ?? false, next = v?.Journal.NextRun, ratings = v?.Journal.Options.Ratings ?? false,
+            total = rows.Length, trakt = v?.Snapshot.Trakt.Count, imdb = v?.Snapshot.Imdb.Count, douban = v?.Snapshot.Douban.Count,
+            pending = rows.Count(r => r.Pending), operations = rows.Where(r => r.Pending).Sum(r => r.Tasks.Count),
+            done = rows.Count(r => r.Done), unmatched = rows.Count(r => Matches(r, "match")),
+            failed = rows.Count(r => Matches(r, "failed")), excluded = rows.Count(r => r.Excluded),
+            queued = v?.Journal.Approved.Count ?? 0
+        };
+    }
+
+    public IEnumerable<object> Items(string? filter) => (View?.Rows ?? []).Where(row => Matches(row, filter)).Select(row => new
+    {
+        row.Key, row.Title, row.Trakt, row.Imdb, row.Douban, row.At, row.TraktRating, row.ImdbRating, row.DoubanRating,
+        row.Pending, row.Excluded, row.Issue, row.Failure, row.Scope,
+        actions = row.Excluded ? [] : row.Tasks.Select(job => job.Action).ToArray()
+    });
+}

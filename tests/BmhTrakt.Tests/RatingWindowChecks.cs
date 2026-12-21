@@ -24,6 +24,7 @@ internal static class RatingWindowChecks
                 try
                 {
                     AgentChecks.CheckCommands(app, store, check);
+                    WatchUiChecks.CheckWindow(check);
                     foreach (var kind in new[] { Kind.Movie, Kind.Episode, Kind.Season })
                     {
                         string title = kind == Kind.Movie ? "测试条目" : new string('长', 30);

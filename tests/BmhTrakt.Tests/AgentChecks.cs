@@ -42,6 +42,18 @@ internal static class AgentChecks
             Run("schedule_set", new { minutes = -1 }).Code == "invalid_arguments",
             "the agent applies validated schedule settings in the running app");
         check(Run("update_check").Code == "not_installed", "a development copy cannot install updates");
+        var cross = Run("watch_status");
+        check(cross.Ok && !cross.Data!.Value.GetProperty("automatic").GetBoolean() &&
+            !cross.Data.Value.GetProperty("busy").GetBoolean() &&
+            cross.Data.Value.GetProperty("total").GetInt32() == 0 &&
+            Run("watch_list", new { filter = "pending" }).Data!.Value.GetProperty("items").GetArrayLength() == 0 &&
+            !JsonSerializer.Serialize(cross).Contains("hidden-"), "watch MCP starts idle and reveals no account details");
+        check(Call("watch_scan", new { resolve = false }).Validate() is null &&
+            Call("open", new { view = "watch" }).Validate() is null &&
+            Run("watch_scan", new { mode = "live" }).Code == "invalid_arguments" &&
+            Run("watch_list", new { filter = "untrusted" }).Code == "invalid_arguments" &&
+            Run("watch_scan", new { resolve = "true" }).Code == "invalid_arguments",
+            "watch scans validate arguments and cannot authorize submission");
     }
 
     private static async Task CheckUpdatesAsync(string root, Action<bool, string> check, CancellationToken stop)

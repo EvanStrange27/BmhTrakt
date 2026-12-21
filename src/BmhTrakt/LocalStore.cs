@@ -216,15 +216,30 @@ internal sealed class LocalStore : IDisposable
         return addedDrafts;
     }
 
+    // A user-confirmed archive import must not generate a burst of "just
+    // watched" notifications. A later play with a newer timestamp is independent.
+    public void RememberImportedWatch(string account, Media media, DateTimeOffset? when)
+    {
+        if (when is null || when < DateTimeOffset.UtcNow.AddDays(-8)) return;
+        var time = when.Value.ToUnixTimeSeconds();
+        SetJson("watch:quiet:" + account + ":" + media.Key, time);
+        if (media.IsFinale && media.SeasonId is int id) SetJson($"watch:quiet:{account}:Season:{id}", time);
+    }
+
     public int ImportRatingHistory(RatingHistory current, RatingHistory? previous,
         IEnumerable<Media> media, IReadOnlyDictionary<string, int>? scores)
     {
         int added = 0;
         lock (gate)
         {
+            var account = CurrentAccount;
             using var tx = db.BeginTransaction();
             foreach (var item in media)
             {
+                if (current.WatchedAt?.TryGetValue(item.Key, out var at) == true &&
+                    long.TryParse(Scalar("SELECT value FROM settings WHERE key=$key",
+                        "watch:quiet:" + account + ":" + item.Key, tx), out var cutoff) &&
+                    at.ToUnixTimeSeconds() <= cutoff + 1) continue;
                 var state = previous?.WatchedAt is { } prior && !prior.ContainsKey(item.Key) ? "new" : "pending";
                 if (AddDraft(RatingDraft(item, state, scores), tx)) added++;
             }

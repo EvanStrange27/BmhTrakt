@@ -51,11 +51,14 @@ internal sealed class McpProcess : IAsyncDisposable
         }
     }
 
+    internal static ProcessStartInfo WatchStartInfo(RatingSite site) => CreateStartInfo(site, "watch");
+
     private static ProcessStartInfo CreateStartInfo(RatingSite site, string command, params string[] args)
     {
         if (site == RatingSite.Imdb)
         {
-            var script = command == "mcp" ? "imdb-personal-mcp.exe" : "imdb-auth.exe";
+            var script = command switch { "watch" => "python.exe", "mcp" => "imdb-personal-mcp.exe", _ => "imdb-auth.exe" };
+            if (command == "watch") args = ["-I", "-u", Path.Combine(AppContext.BaseDirectory, "Watch", "Imdb.py")];
             var executable = Path.Combine(ImdbDirectory, "Scripts", script);
             if (!File.Exists(executable)) throw new InvalidOperationException("请先安装 IMDb MCP（见 README）。");
             var start = Command(executable, args);
@@ -72,7 +75,9 @@ internal sealed class McpProcess : IAsyncDisposable
             (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator),
             path => Path.IsPathFullyQualified(path.Trim('"')) && File.Exists(Path.Combine(path.Trim('"'), "node.exe")));
         if (node is null) throw new InvalidOperationException("请安装 Node.js 22.13 或更新版本并重新打开应用。");
-        var douban = Command(Path.Combine(node.Trim('"'), "node.exe"), [entry, command, .. args]);
+        var douban = Command(Path.Combine(node.Trim('"'), "node.exe"), command == "watch" ?
+            [Path.Combine(AppContext.BaseDirectory, "Watch", "Douban.mjs"), Path.GetDirectoryName(entry)!] :
+            [entry, command, .. args]);
         douban.Environment["DOUBAN_CLI_HOME"] = DoubanSession;
         return douban;
     }

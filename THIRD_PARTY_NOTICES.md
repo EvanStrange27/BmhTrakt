@@ -16,6 +16,11 @@ BmhTrakt was extracted from a larger local workspace as a standalone Windows app
 
 The [application lockfile](src/BmhTrakt/packages.lock.json) records the direct and transitive NuGet versions and content hashes. The [notice index](notices/INDEX.md) maps the original notices to each package. The installer includes these notices beside the executable.
 
+## Watch history and external IDs
+
+- **Wikidata.** The bundled [ID index](src/BmhTrakt/Watch/Wikidata.tsv.gz) contains public identifiers and season ordinals from Wikidata contributors, available under [CC0](https://www.wikidata.org/wiki/Wikidata:Licensing). It uses [Douban film ID](https://www.wikidata.org/wiki/Property:P4529), [IMDb ID](https://www.wikidata.org/wiki/Property:P345), series and season statements. Run `python scripts/Update-WatchIndex.py` to rebuild it from public queries before packaging. This script removes ambiguous pairs and does not access a personal library.
+- The watch adapters call the independently installed [IMDb Personal MCP](https://github.com/TimurKutsenko/imdb-personal-mcp/tree/1ba368b360003cfc18e6c59fea457835db75642b) and [Douban CLI](https://github.com/AaronZ345/douban-cli/tree/v0.3.0) libraries for authenticated requests, collection pages and verified record edits. Those libraries are not bundled. [IMDb's Watched FAQ](https://help.imdb.com/article/imdb/new-features-updates/mark-as-watched-faq/GR2SD7Y4LZVNHUVH), [IMDB-Trakt-Syncer](https://github.com/RileyXX/IMDB-Trakt-Syncer) and [MovieRatingSync](https://github.com/Smokelweiss/MovieRatingSync) informed the behavior and interface research. The synchronization engine and adapters are original to this project.
+
 ## Service marks and external integrations
 
 - **Trakt.** The unmodified `Trakt.png` is the violet disc supplied in the Trakt web repository. This image is the only file taken from that project. Trakt retains its brand rights. BmhTrakt uses Trakt but is not endorsed or certified by Trakt. [Exact source image](https://github.com/trakt/trakt-web/blob/905ba51effb6975a35234f4968e00f2185a0340d/projects/client/static/email/brand/mark-violet-disc.png) · [Upstream license](notices/Trakt-Web-LICENSE.txt) · [Trakt API use policy](https://developer.trakt.tv/docs/api-use-policy)

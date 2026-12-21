@@ -51,8 +51,8 @@ internal sealed partial class TrayApp
         controls.Children.Add(syncRow);
         var liveToggle = new CheckBox { Content = "启用实际双向同步和评分通知", IsChecked = runner.Live,
             Foreground = ui.Text, Margin = new Thickness(0, 6, 0, 5) };
-        liveToggle.Checked += (_, _) => { runner.Live = true; WakeImdbChecks(); };
-        liveToggle.Unchecked += (_, _) => runner.Live = false;
+        liveToggle.Checked += (_, _) => { runner.Live = true; watch.ModeChanged(); WakeImdbChecks(); };
+        liveToggle.Unchecked += (_, _) => { runner.Live = false; watch.ModeChanged(); };
         controls.Children.Add(liveToggle);
         scanStatus = ui.Label(lastScanMessage ?? "默认使用预览模式。", muted: true);
         controls.Children.Add(scanStatus);
@@ -157,6 +157,7 @@ internal sealed partial class TrayApp
                 row.Children.Add(traktLoginButton);
                 row.Children.Add(ui.Button("断开授权", async (_, _) =>
                 {
+                    await watch.DetachAsync();
                     await runner.AccountOperationAsync(() => { trakt.Disconnect(); return Task.FromResult(true); }, exit.Token);
                     await CheckServicesAsync();
                 }));
@@ -263,6 +264,7 @@ internal sealed partial class TrayApp
         authorizing = true;
         try
         {
+            await watch.DetachAsync();
             SaveClient(id);
             if (serviceLabels.TryGetValue("Trakt", out var label)) label.Text = "请在浏览器中完成授权。";
             var account = await runner.AccountOperationAsync(() => trakt.AuthorizeAsync(exit.Token), exit.Token);
@@ -347,6 +349,7 @@ internal sealed partial class TrayApp
             entered = true;
             if (interactive)
             {
+                await watch.DetachAsync();
                 bool imported = await McpProcess.SignInAsync(site, () => MessageBox.Show(
                     "在独立的 Edge 窗口登录 IMDb。登录成功后返回此处导入会话。",
                     "IMDb 登录", MessageBoxButton.OKCancel, MessageBoxImage.Information) == MessageBoxResult.OK, exit.Token);

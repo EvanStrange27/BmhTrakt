@@ -72,6 +72,7 @@ internal sealed partial class TrayApp : Application
         reader = new(() => store.Get("bmh_exe"));
         trakt = new(store, http);
         runner = new(store, reader, trakt);
+        watch = new(store, runner, trakt, McpGate, exit.Token);
         runner.DraftsChanged += NotifyPending;
         audienceCache = new(store, TimeProvider.System, AudienceBrowser.ReadTargetAsync, exit.Token);
         icon = new(Path.Combine(AppContext.BaseDirectory, "Sync.ico"), Forms.SystemInformation.SmallIconSize);
@@ -109,6 +110,7 @@ internal sealed partial class TrayApp : Application
         };
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("立即同步", null, async (_, _) => await SyncFromTrayAsync());
+        menu.Items.Add("跨平台同步", null, (_, _) => ShowWatchWindow());
         menu.Items.Add("待匹配条目", null, (_, _) => ShowMatches());
         menu.Items.Add("待评分", null, (_, _) => ShowInbox());
         menu.Items.Add("检查连接与登录", null, (_, _) => ShowPanel(false));
@@ -133,6 +135,7 @@ internal sealed partial class TrayApp : Application
         };
         tray.Visible = true;
         StartAgentServer();
+        StartWatchTimer();
         ResetScanTimer();
         store.RatingsChanged += WakeImdbChecks;
         ratingNotifications = new(store, Dispatcher);
@@ -190,6 +193,7 @@ internal sealed partial class TrayApp : Application
             UpdateStatus(trigger == ScanTrigger.Manual ? result.Message : "后台检查 · " + result.Message);
             RefreshPreview();
             NotifyMatches();
+            if (runner.Live && result.Changes.Any(c => c.Watched)) watch.CheckDue(early: true);
             if (runner.Live)
             {
                 var source = result.Read.Success ? SyncHealth.Healthy
@@ -260,6 +264,9 @@ internal sealed partial class TrayApp : Application
                 traktLoginButton?.BringIntoView();
                 traktLoginButton?.Focus();
                 return;
+            case "watch":
+                ShowWatchWindow();
+                return;
             case "sync":
                 ShowPanel(true);
                 scanStatus?.BringIntoView();
@@ -313,9 +320,11 @@ internal sealed partial class TrayApp : Application
         if (stopping) return;
         stopping = true;
         timer.Stop();
+        watchTimer?.Stop();
         playback?.Dispose();
         playback = null;
         exit.Cancel();
+        await watch.WaitAsync();
         await runner.WaitUntilIdleAsync();
         if (imdbWorker is not null)
             try { await imdbWorker; } catch (OperationCanceledException) { }

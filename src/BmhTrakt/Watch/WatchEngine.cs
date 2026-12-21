@@ -1,0 +1,355 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace BmhTrakt;
+
+// Only the local settings store owns snapshots and consent. The active pointer
+// is invalidated on login; the three verified user IDs partition all other data.
+internal sealed class WatchStorage(LocalStore store)
+{
+    private const string Active = "watch:active";
+    public WatchAccounts? Profile => store.GetJson<WatchAccounts>(Active) is { } p &&
+        p.Trakt == store.CurrentAccount ? p : null;
+    private static string Key(WatchAccounts profile, string name) => $"watch:{profile.Key}:{name}";
+    public WatchCatalog Catalog(WatchAccounts profile) =>
+        store.GetJson<WatchCatalog>(Key(profile, "catalog")) ?? new();
+    public WatchJournal Journal(WatchAccounts profile) =>
+        store.GetJson<WatchJournal>(Key(profile, "journal")) ?? new();
+    public WatchSnapshot? Snapshot(WatchAccounts profile) => store.GetJson<WatchSnapshot>(Key(profile, "snapshot"));
+    public void Save(WatchAccounts profile, WatchCatalog catalog) => store.SetJson(Key(profile, "catalog"), catalog);
+    public void Save(WatchAccounts profile, WatchJournal journal) => store.SetJson(Key(profile, "journal"), journal);
+    public void Save(WatchSnapshot data) => store.SetJson(Key(data.Accounts, "snapshot"), data);
+    public void Activate(WatchAccounts profile) => store.SetJson(Active, profile);
+    public void Detach() => store.Set(Active, null);
+
+    public WatchView? Load()
+    {
+        if (Profile is not { } profile || Snapshot(profile) is not { } data || data.Accounts != profile) return null;
+        return WatchPlanner.Build(data, Catalog(profile), Journal(profile));
+    }
+
+    public void Clear()
+    {
+        if (Profile is not { } profile) return;
+        Detach();
+        foreach (var name in new[] { "catalog", "journal", "snapshot" }) store.Set(Key(profile, name), null);
+    }
+}
+
+internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<CancellationToken, IWatchSession> connect)
+{
+    public WatchStorage Storage { get; } = new(store);
+
+    internal static HashSet<string> Signals(WatchSnapshot data)
+    {
+        var keys = data.Trakt.Keys.Select(k => "T:" + k).ToHashSet();
+        foreach (var key in data.Ratings.Keys) keys.Add("RT:" + key);
+        foreach (var item in data.Imdb.Values)
+        {
+            keys.Add("I:" + item.Id);
+            if (item.Rating.HasValue) keys.Add("RI:" + item.Id);
+        }
+        foreach (var item in data.Douban.Values)
+        {
+            keys.Add("D:" + item.Id);
+            if (item.Rating.HasValue) keys.Add("RD:" + item.Id);
+        }
+        return keys;
+    }
+
+    private static string Signal(WatchOperation task) =>
+        (task.Site switch { RatingSite.Imdb => "I:", RatingSite.Douban => "D:", _ => "T:" }) + task.Id;
+
+    private static void ReconcileQueue(WatchView view)
+    {
+        var j = view.Journal;
+        var valid = view.Rows.Where(r => r.Pending).SelectMany(row => row.Tasks).Select(op => op.Key).ToHashSet();
+        foreach (var (key, remainder) in j.AfterWatch.ToArray())
+        {
+            if (valid.Contains(key) && j.Approved.Contains(key)) continue;
+            if (j.Approved.Contains(key) && valid.Contains(remainder))
+            {
+                j.Approved.Add(remainder);
+                if (j.Errors.TryGetValue(key, out var error)) j.Errors[remainder] = error;
+            }
+            j.AfterWatch.Remove(key);
+        }
+        j.Approved.IntersectWith(valid);
+        foreach (var key in j.Errors.Keys.Where(k => !valid.Contains(k)).ToArray()) j.Errors.Remove(key);
+    }
+
+    internal static WatchOperation[] Select(WatchView view, HashSet<string>? requested, bool automatic)
+    {
+        var j = view.Journal;
+        var current = Signals(view.Snapshot);
+        var tasks = new List<WatchOperation>();
+        if (automatic)
+        {
+            if (j.Paused || !j.Options.Automatic) return [];
+            j.Removed.UnionWith(j.PriorSignals.Except(current));
+        }
+        foreach (var row in view.Rows.Where(row => row.Pending))
+        {
+            bool newWatch = row.Signals.Any(s => !s.StartsWith("R", StringComparison.Ordinal) && !j.PriorSignals.Contains(s));
+            bool newRating = row.Signals.Any(s => s.StartsWith("R", StringComparison.Ordinal) && !j.PriorSignals.Contains(s));
+            foreach (var task in row.Tasks)
+            {
+                var key = Signal(task);
+                bool userApproved = requested?.Contains(task.Key) == true;
+                if (automatic)
+                {
+                    // Never recreate a manual removal or import an old backlog as
+                    // a side effect of a new rating/newly discovered mapping.
+                    if (j.Removed.Contains(key) || task.Rating.HasValue && j.Removed.Contains("R" + key)) continue;
+                    if (!j.Approved.Contains(task.Key) && !(task.AddWatch ? newWatch : newRating || newWatch)) continue;
+                }
+                else if (!userApproved) continue;
+                tasks.Add(task);
+            }
+        }
+        j.Approved.UnionWith(tasks.Select(task => task.Key));
+        if (automatic) j.PriorSignals = current;
+        return tasks.DistinctBy(task => task.Target).ToArray();
+    }
+
+    public WatchView Update(WatchView view, Action<WatchJournal, WatchCatalog> change)
+    {
+        var profile = view.Snapshot.Accounts;
+        if (Storage.Profile != profile) throw new WatchFailure("账号已切换，请重新扫描。");
+        var j = view.Journal;
+        change(j, view.Catalog);
+        var rebuilt = WatchPlanner.Build(view.Snapshot, view.Catalog, j);
+        ReconcileQueue(rebuilt);
+        Storage.Save(profile, j);
+        Storage.Save(profile, view.Catalog);
+        return rebuilt;
+    }
+
+    public WatchView Configure(WatchView view, WatchOptions options)
+    {
+        if (options.Minutes is < 1 or > 10080) throw new WatchFailure("间隔须为 1 至 10080 分钟。");
+        return Update(view, (j, _) =>
+        {
+            if (options.Automatic && (!j.Options.Automatic || options.Ratings != j.Options.Ratings))
+                j.PriorSignals = Signals(view.Snapshot);
+            j.Paused = false;
+            j.NextRun = options.Automatic ? DateTimeOffset.UtcNow.AddMinutes(options.Minutes) : null;
+            if (options.Private != j.Options.Private || options.Ratings != j.Options.Ratings) j.Approved.Clear();
+            j.Options = options;
+        });
+    }
+
+    public async Task<WatchMapping> ValidateAsync(WatchView view, WatchRow row,
+        WatchMappingInput input, CancellationToken stop)
+    {
+        using var session = connect(stop);
+        session.Bind(view.Snapshot.Accounts);
+        var resolver = new WatchResolver(session, view.Snapshot, view.Catalog, WatchIndex.Instance);
+        return await resolver.MatchAsync(row, input);
+    }
+
+    public WatchView Confirm(WatchView view, WatchMapping mapping) => Update(view, (j, catalog) =>
+    {
+        var m = mapping.Link.Media;
+        if (mapping.Show is { } show) catalog.Shows[show.Id] = show;
+        if (mapping.Detail is { } detail) catalog.Details[detail.Id] = detail;
+        catalog.Confirmed[m.Key] = mapping.Link;
+        j.Log(m.Label, "已确认平台匹配");
+    });
+
+    public async Task<WatchView> RunAsync(bool automatic, HashSet<string>? requested, bool resolve,
+        Action<string> progress, CancellationToken stop, Action<WatchView>? preview = null)
+    {
+        var active = Storage.Profile;
+        var writing = automatic || requested is not null;
+        var oldJournal = active is null ? new WatchJournal() : Storage.Journal(active);
+        if (writing && (active is null || !live())) throw new WatchFailure("请先完成扫描并启用实际同步。");
+        if (automatic && (!oldJournal.Options.Automatic || oldJournal.Paused))
+            throw new WatchFailure("跨平台自动同步已暂停。");
+        var prior = active is null ? null : Storage.Snapshot(active);
+        if (requested is not null && active is not null && prior is not null)
+        {
+            var displayed = WatchPlanner.Build(prior, Storage.Catalog(active), oldJournal);
+            var visible = displayed.Rows.Where(r => r.Pending).SelectMany(row => row.Tasks).Select(t => t.Key);
+            requested = requested.Intersect(visible).ToHashSet();
+            oldJournal.Approved.UnionWith(requested);
+            Storage.Save(active, oldJournal);
+        }
+        // A manual confirmation always revalidates both the source and target
+        // lists, even if the preview was produced only a moment earlier.
+        var quick = automatic && prior is not null && prior.FullAt > DateTimeOffset.UtcNow.AddDays(-1);
+        using var session = connect(stop);
+        // Scores are part of every read-only comparison. Publishing them is a
+        // separate opt-in, so enabling it never treats existing votes as new.
+        var data = await session.ScanAsync(quick ? prior : null, true);
+        var profile = data.Accounts;
+        if (profile.Trakt != store.CurrentAccount || writing && (active != profile || Storage.Profile != active))
+        {
+            Storage.Detach();
+            throw new WatchFailure("三端账号组合已变化，未写入。请重新扫描并确认。");
+        }
+        var j = active == profile ? oldJournal : Storage.Journal(profile);
+        if (active != profile)
+        {
+            j.Options = j.Options with { Automatic = false };
+            j.NextRun = null;
+            j.Paused = false;
+            j.Approved.Clear();
+            j.AfterWatch.Clear();
+        }
+        stop.ThrowIfCancellationRequested();
+        var catalog = Storage.Catalog(profile);
+        var resolver = new WatchResolver(session, data, catalog, WatchIndex.Instance);
+        resolver.ReuseDrafts(store);
+        Storage.Save(data);
+        Storage.Save(profile, j);
+        Storage.Activate(profile);
+        long nextView = 0;
+        void Checkpoint()
+        {
+            Storage.Save(profile, catalog);
+            if (preview is null || Environment.TickCount64 < nextView) return;
+            nextView = Environment.TickCount64 + 60000;
+            // Give the dispatcher an independent copy while this worker continues.
+            if (Storage.Load() is { } partial) preview(partial);
+        }
+        try
+        {
+            if (resolve)
+            {
+                Checkpoint();
+                await resolver.EnrichAsync(progress, Checkpoint, stop);
+                j.CatalogWarning = resolver.Warning;
+                if (j.CatalogWarning is { } warning)
+                {
+                    j.Log("匹配未全部完成", warning, true);
+                    if (automatic) throw new WatchFailure(warning);
+                }
+            }
+            stop.ThrowIfCancellationRequested();
+            var view = WatchPlanner.Build(data, catalog, j);
+            var confirmed = view.Rows.Where(r => r.Pending).SelectMany(r => r.Tasks).Select(t => t.Key).ToHashSet();
+            if (requested is not null)
+                foreach (var key in requested.ToArray())
+                    if (!confirmed.Contains(key) && j.AfterWatch.TryGetValue(key, out var remainder) && confirmed.Contains(remainder))
+                    {
+                        requested.Remove(key);
+                        requested.Add(remainder);
+                    }
+            ReconcileQueue(view);
+            if (j.Errors.Count > 0) view = WatchPlanner.Build(data, catalog, j);
+            if (!writing)
+            {
+                j.Log("全量预览", $"共 {view.Rows.Length} 行，待同步 {view.Rows.Count(r => r.Pending)} 行");
+                return view;
+            }
+            var tasks = Select(view, requested, automatic);
+            if (requested is not null && requested.Except(tasks.Select(t => t.Key)).Any())
+                j.Log("写入前复查", "跳过记录或匹配已经变化的操作");
+            Storage.Save(profile, j);
+            await DeliverAsync(session, view, tasks, progress, stop);
+            return WatchPlanner.Build(data, catalog, j);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            if (writing) j.Paused = true;
+            j.Log("已暂停", "保留已核对的记录和匹配，下次先重新扫描");
+            throw;
+        }
+        finally
+        {
+            Storage.Save(profile, catalog);
+            Storage.Save(data);
+            if (j.Options.Automatic) j.NextRun = DateTimeOffset.UtcNow.AddMinutes(j.Options.Minutes);
+            Storage.Save(profile, j);
+        }
+    }
+
+    private async Task DeliverAsync(IWatchSession session, WatchView view, WatchOperation[] tasks,
+        Action<string> progress, CancellationToken stop)
+    {
+        var j = view.Journal;
+        var data = view.Snapshot;
+        var blocked = new HashSet<RatingSite>();
+        for (int n = 0; n < tasks.Length; n++)
+        {
+            var task = tasks[n];
+            stop.ThrowIfCancellationRequested();
+            if (blocked.Contains(task.Site))
+            {
+                j.Errors[task.Key] = task.Site.Name() + " 已暂停访问，保留任务稍后重试。";
+                continue;
+            }
+            if (!live() || Storage.Profile != data.Accounts) throw new WatchFailure("账号或同步模式已变更，已停止写入。");
+            progress($"正在核对并同步 {n + 1} / {tasks.Length} · {task.Action}");
+            try
+            {
+                if (task.RatingOnlyKey is { } remainder)
+                {
+                    j.AfterWatch[task.Key] = remainder;
+                    Storage.Save(data.Accounts, j);
+                }
+                var receipt = await session.WriteAsync(task);
+                if (receipt.Id != task.Id || !receipt.Watched || task.Rating.HasValue && receipt.Rating is null)
+                    throw new WatchFailure("尚未回读到目标记录。", false);
+                ApplyReceipt(data, task, receipt);
+                j.Approved.Remove(task.Key);
+                j.AfterWatch.Remove(task.Key);
+                j.Errors.Remove(task.Key);
+                j.PriorSignals.Add(Signal(task));
+                if (receipt.Rating.HasValue) j.PriorSignals.Add("R" + Signal(task));
+                j.Log(task.Media.Label, task.Rating.HasValue && receipt.Rating != task.Rating ?
+                    task.Site.Name() + " 已看，保留已有评分" : task.Action);
+            }
+            catch (Exception e) when (!stop.IsCancellationRequested)
+            {
+                if (e is WatchFailure { Halt: true } or HttpRequestException or OperationCanceledException) blocked.Add(task.Site);
+                var message = ErrorText(e);
+                j.Errors[task.Key] = message;
+                j.Log(task.Media.Label, task.Action + " · " + message, true);
+                if (e is WatchFailure && message.Contains("账号", StringComparison.Ordinal))
+                {
+                    j.Paused = true;
+                    throw;
+                }
+            }
+            Storage.Save(data.Accounts, j);
+            if (n % 20 == 19) Storage.Save(data);
+        }
+    }
+
+    private static void ApplyReceipt(WatchSnapshot data, WatchOperation job, WatchReceipt receipt)
+    {
+        var m = job.Media;
+        if (job.Site == RatingSite.Trakt)
+        {
+            if (job.AddWatch) data.Trakt.TryAdd(m.Key, new(m, job.At));
+            if (receipt.Rating is int rating) data.Ratings[m.Key] = rating;
+            return;
+        }
+        var list = job.Site == RatingSite.Imdb ? data.Imdb : data.Douban;
+        if (list.TryGetValue(job.Id, out var item))
+            list[job.Id] = item with { Rating = receipt.Rating ?? item.Rating };
+        else list[job.Id] = new(job.Id, m.Label, job.Site == RatingSite.Douban ? "entry" :
+            m.Kind == Kind.Movie ? "movie" : "episode", true, Rating: receipt.Rating);
+    }
+
+    public static string ErrorText(Exception ex) => ex switch
+    {
+        WatchFailure failure => failure.Message,
+        HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } => "Trakt 访问频率受限，请稍后重试。",
+        HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden } => "请检查 Trakt 授权。",
+        HttpRequestException { StatusCode: HttpStatusCode.NotFound } => "Trakt 未找到指定条目。",
+        HttpRequestException { StatusCode: { } code } => $"Trakt 请求失败（HTTP {(int)code}），请稍后重试。",
+        HttpRequestException => "Trakt 连接失败，请检查网络后重新扫描。",
+        InvalidDataException => "Trakt 返回的记录或分页不完整，已停止。请重新扫描。",
+        OperationCanceledException => "连接超时，请稍后重试。",
+        _ => "操作未完成，请检查连接后重新扫描。"
+    };
+}

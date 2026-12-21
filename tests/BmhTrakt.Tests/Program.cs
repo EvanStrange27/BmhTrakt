@@ -7,6 +7,8 @@ using BmhTrakt;
 if (args is ["--mock-ratings"]) { await McpRatingChecks.ServeAsync(); return; }
 if (args is ["--mcp-smoke"]) { await McpRatingChecks.LiveSmokeAsync(); return; }
 if (args is ["--notification-smoke"]) { await RatingNoticeChecks.RunLiveAsync(); return; }
+if (args is ["--watch-read-smoke"]) { await WatchChecks.ReadOnlyAsync(); return; }
+if (args is ["--watch-layout", var folder]) { await WatchUiChecks.RenderAsync(folder); return; }
 
 var checks = 0;
 var now = DateTimeOffset.Parse("2026-12-01T00:00:00Z");
@@ -348,6 +350,7 @@ ImdbVerificationChecks.Run(Check);
 await McpRatingChecks.RunAsync(Check);
 await ImdbEdgeLoginChecks.RunAsync(Check);
 await AgentChecks.RunAsync(Check);
+await WatchChecks.RunAsync(Check);
 await RatingWindowChecks.RunAsync(Check);
 Console.WriteLine($"{checks} BmhTrakt checks passed.");
 
