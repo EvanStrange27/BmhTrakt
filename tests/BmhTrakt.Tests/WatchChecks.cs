@@ -382,10 +382,13 @@ internal static class WatchChecks
             check(library.History.Count == 2 && library.History[Movie.Key].At == Now &&
                 library.History["Episode:500"].At is null && library.Ratings[Movie.Key] == 9 &&
                 handler.HistoryPages == 3, "complete paged history collapses rewatches, preserving the latest date and unknown dates");
+            check(handler.Ends.Count == 3 && handler.Ends.Distinct().Count() == 1 &&
+                DateTimeOffset.TryParse(handler.Ends[0], out _),
+                "all pages of both movie and episode histories use the same upper time bound");
             var cached = Empty() with { Revision = library.Revision, Trakt = library.History };
             var incremental = await client.WatchLibraryAsync(cached, false, _ => { }, default);
             check(incremental.History.Count == 2 && handler.HistoryPages == 3, "reuse history for unchanged Trakt revisions");
-            foreach (var fault in new[] { "short", "repeat" })
+            foreach (var fault in new[] { "short", "repeat", "changed-total", "wrong-page" })
             {
                 handler.Fault = fault;
                 bool rejected = false;
@@ -405,6 +408,7 @@ internal static class WatchChecks
     {
         public int Posts;
         public int HistoryPages;
+        public readonly List<string?> Ends = new();
         public string? Fault;
         public bool Bad;
         public DateTimeOffset? At;
@@ -414,6 +418,8 @@ internal static class WatchChecks
                 { Content = new StringContent(json, Encoding.UTF8, "application/json") };
             const string found = """[{"type":"movie","movie":{"title":"星际穿越","year":2014,"ids":{"trakt":81,"imdb":"tt0816692"}}}]""";
             var url = request.RequestUri!.AbsolutePath;
+            if (url is "/sync/history/movies" or "/sync/history/episodes")
+                Ends.Add(System.Web.HttpUtility.ParseQueryString(request.RequestUri.Query)["end_at"]);
             if (url.StartsWith("/search/imdb/")) return Reply(found);
             if (url == "/sync/last_activities") return Reply("""
                 {"movies":{"watched_at":"2026-12-15T10:00:00Z"},"episodes":{"watched_at":null}}
@@ -429,7 +435,8 @@ internal static class WatchChecks
                     watched_at = first ? Now : Now.AddDays(-10)
                 };
                 var page = Reply(JsonSerializer.Serialize(new[] { data }));
-                page.Headers.Add("X-Pagination-Item-Count", Fault == "short" ? "3" : "2");
+                page.Headers.Add("X-Pagination-Page", first || Fault == "wrong-page" ? "1" : "2");
+                page.Headers.Add("X-Pagination-Item-Count", Fault == "short" || Fault == "changed-total" && !first ? "3" : "2");
                 page.Headers.Add("X-Pagination-Page-Count", "2");
                 return page;
             }

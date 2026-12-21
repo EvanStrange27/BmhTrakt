@@ -26,6 +26,7 @@ internal sealed partial class TraktClient
         if (previous?.Revision == revision) history = new(previous.Trakt);
         else
         {
+            var through = DateTimeOffset.UtcNow;
             foreach (var kind in new[] { Kind.Movie, Kind.Episode })
             {
                 var path = kind == Kind.Movie ? "sync/history/movies" : "sync/history/episodes";
@@ -40,7 +41,7 @@ internal sealed partial class TraktClient
                         DateTimeStyles.AssumeUniversal, out var t) && t > DateTimeOffset.UnixEpoch ? t : null;
                     if (!history.TryGetValue(media.Key, out var old) || at.HasValue && (old.At is null || old.At < at))
                         history[media.Key] = new(media, at, row.Prop("show").Prop("ids").Text("imdb"));
-                }, stop, count => progress($"Trakt · { (kind == Kind.Movie ? "电影" : "单集") }已读 {count} 条"));
+                }, stop, count => progress($"Trakt · {(kind == Kind.Movie ? "电影" : "单集")}已读 {count} 条"), through);
             }
         }
         var scores = new Dictionary<string, int>();

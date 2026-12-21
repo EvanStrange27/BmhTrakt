@@ -112,9 +112,16 @@ internal sealed partial class TraktClient
     }
 
     private async Task ReadSyncPagesAsync(string path, Action<JsonElement> read, CancellationToken stop,
-        Action<int>? progress = null)
+        Action<int>? progress = null, DateTimeOffset? through = null)
     {
         const int requestedLimit = 250;
+        // Unbounded history pages may have been cached at different times.
+        // Freeze the range once for the entire walk, including all pages.
+        if (path.StartsWith("sync/history/", StringComparison.Ordinal))
+        {
+            var end = (through ?? DateTimeOffset.UtcNow).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss'Z'", CultureInfo.InvariantCulture);
+            path += (path.Contains('?') ? '&' : '?') + "end_at=" + Escape(end);
+        }
         var separator = path.Contains('?') ? '&' : '?';
         int? last = null, expected = null;
         int received = 0;
@@ -124,7 +131,11 @@ internal sealed partial class TraktClient
             var rows = await AuthedAsync($"{path}{separator}page={page}&limit={requestedLimit}", HttpMethod.Get,
                 null, stop, response =>
                 {
-                    if (response.Headers.TryGetValues("X-Pagination-Item-Count", out var totals))
+                    if (response.Headers.TryGetValues("X-Pagination-Page", out var indices) &&
+                        (!int.TryParse(indices.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out int reported) ||
+                         reported != page))
+                        throw new InvalidDataException("Trakt 返回的页码与请求不符。");
+                    if (through.HasValue && response.Headers.TryGetValues("X-Pagination-Item-Count", out var totals))
                     {
                         if (!int.TryParse(totals.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out int total) ||
                             expected.HasValue && expected != total)
