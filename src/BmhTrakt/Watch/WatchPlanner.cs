@@ -11,6 +11,7 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
     private readonly Dictionary<string, Media> media = new();
     private readonly Dictionary<string, string> douban = new();
     private readonly Dictionary<string, string> source = new();
+    private readonly Dictionary<string, EpisodeMatch> episodeLinks = new();
     private readonly HashSet<string> usedImdb = new();
     private readonly HashSet<string> usedDouban = new();
     private readonly List<WatchRow> rows = new();
@@ -41,13 +42,32 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
             }
         }
         foreach (var link in catalog.Confirmed.Values) media[link.Media.Key] = link.Media;
+        foreach (var group in catalog.Shows.Values.Where(s => s.Imdb is not null).GroupBy(s => s.Imdb!))
+        {
+            if (group.Count() != 1 || !catalog.EpisodeIds.TryGetValue(group.Key, out var list) ||
+                list.At < snapshot.At.AddDays(-8)) continue;
+            foreach (var (key, link) in WatchEpisodeLinks.Match(group.First(), list.Episodes))
+            {
+                if (media[key].Imdb is not null || catalog.Confirmed.ContainsKey(key) ||
+                    snapshot.Trakt.GetValueOrDefault(key)?.ShowImdb is string parent && parent != group.Key) continue;
+                if (snapshot.Imdb.TryGetValue(link.Title.Id, out var watched) &&
+                    (watched.Parent != link.Series || watched.Season != link.Title.Season || watched.Episode != link.Title.Episode))
+                    continue;
+                media[key] = media[key] with { Imdb = link.Title.Id };
+                episodeLinks[key] = link;
+            }
+        }
         // If a service reuses an ID, do not let a single watch fan out to both works.
         foreach (var group in media.Values.Where(m => m.Imdb is not null && m.Kind != Kind.Season)
                      .GroupBy(m => m.Imdb!).Where(g => g.Count() > 1).ToArray())
         {
             var chosen = group.Where(m => catalog.Confirmed.ContainsKey(m.Key)).ToArray();
             foreach (var m in group)
-                if (chosen.Length != 1 || chosen[0] != m) media[m.Key] = m with { Imdb = null };
+                if (chosen.Length != 1 || chosen[0] != m)
+                {
+                    media[m.Key] = m with { Imdb = null };
+                    episodeLinks.Remove(m.Key);
+                }
         }
 
         var candidates = new Dictionary<string, string>();
@@ -69,9 +89,15 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
         {
             foreach (var season in show.Seasons)
             {
-                var matches = catalog.Details.Values.Where(item => item.Kind == "series" && item.Other == show.Imdb &&
-                    item.Count == season.Count && (item.SeasonNumber() == season.Season.Season ||
-                    item.SeasonNumber() is null && show.Ended && show.Seasons.Length == 1 && season.Season.Season == 1)).ToArray();
+                // Some Douban season pages cite the premiere's IMDb ID. Only
+                // accept a direct first-episode ID plus the ordinal and count.
+                var first = season.Episodes.Where(ep => ep.Episode == 1).ToArray();
+                var premiere = first.Length == 1 ? first[0].Imdb : null;
+                var matches = catalog.Details.Values.Where(item => item.Kind == "series" && item.Other is not null &&
+                    item.Count == season.Count && (item.Other == show.Imdb &&
+                    (item.SeasonNumber() == season.Season.Season || item.SeasonNumber() is null &&
+                     show.Ended && show.Seasons.Length == 1 && season.Season.Season == 1) ||
+                    premiere == item.Other && item.SeasonNumber() == season.Season.Season)).ToArray();
                 if (matches.Length == 1) candidates[season.Season.Key] = matches[0].Id;
             }
         }
@@ -122,7 +148,9 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
             var origin = $"{db}/{whole}/{m.ShowId}/{m.Season}/{group.Count}";
             if (complete && db is not null)
             {
-                Add(tasks, m, RatingSite.Douban, db, d is null, at, d?.Rating, rating, origin, show.Imdb, group.Count);
+                bool review = !t && i && markedSeries is null && eps.Any(ep => episodeLinks.GetValueOrDefault(ep.Key)?.BySequence == true);
+                var expected = catalog.Details.GetValueOrDefault(db)?.Other ?? show.Imdb;
+                Add(tasks, m, RatingSite.Douban, db, d is null, at, d?.Rating, rating, origin, expected, group.Count, review);
                 if (t && tr is null) Add(tasks, m, RatingSite.Trakt, m.Key, false, at, tr, rating, origin);
             }
             var reason = !complete ? "未确认全季正片已播完，暂不展开" : db is null ? "待匹配豆瓣季度" : null;
@@ -197,7 +225,7 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
     }
 
     private void Add(List<WatchOperation> tasks, Media m, RatingSite site, string id, bool missing, DateTimeOffset? at,
-        int? existing, int? score, string origin, string? expected = null, int? count = null)
+        int? existing, int? score, string origin, string? expected = null, int? count = null, bool seasonReview = false)
     {
         int? rating = score.HasValue && existing is null ? site.Stars(score.Value) : null;
         if (!missing && !rating.HasValue) return;
@@ -206,7 +234,8 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
         if (site == RatingSite.Douban && catalog.Confirmed.GetValueOrDefault(m.Key)?.Douban == id)
             expected = null;
         tasks.Add(new(m, site, id, missing, at, rating, site == RatingSite.Douban && journal.Options.Private,
-            origin, expected, count));
+            origin, expected, count, site == RatingSite.Trakt && source.ContainsKey(m.Key) && rating is null ?
+                null : episodeLinks.GetValueOrDefault(m.Key), seasonReview));
     }
 
     private void Publish(WatchRow row)

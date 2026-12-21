@@ -49,7 +49,7 @@ internal sealed partial class TrayApp
         if (name == "status") return Reply.Success(StatusData());
         if (name == "services") return ServiceReport();
         if (name == "watch_status") return Reply.Success(watch.Status());
-        if (name == "watch_list") return Page(request, watch.Items(request.Text("filter")));
+        if (name == "watch_list") return Page(request, watch.Items(request.Text("filter"), request.Text("source"), request.Text("kind")));
         if (name == "sync_last")
         {
             var report = runner.LastManual;
@@ -88,8 +88,12 @@ internal sealed partial class TrayApp
                     await CheckServicesAsync();
                     return ServiceReport();
                 case "watch_scan":
+                case "watch_episodes":
                     if (watch.Busy || authorizing || mcpSignIns.Count > 0) return Busy();
-                    watch.Start(resolve: !request.Arguments.TryGetValue("resolve", out var resolve) || resolve.GetBoolean());
+                    if (name == "watch_episodes" && watch.View is null)
+                        return Reply.Error("no_preview", "请先扫描三端历史。");
+                    watch.Start(resolve: !request.Arguments.TryGetValue("resolve", out var resolve) || resolve.GetBoolean(),
+                        episodesOnly: name == "watch_episodes");
                     return Reply.Success(watch.Status(), "started", "后台只读扫描已启动，请通过 watch status 查看结果。");
                 case "ratings_check":
                     return await CheckRatingAsync(request.Text("key")!);

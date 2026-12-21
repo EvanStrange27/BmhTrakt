@@ -34,7 +34,7 @@ internal static class WatchUiChecks
             var storage = new WatchStorage(store);
             var snapshot = WatchChecks.Empty();
             var movie = WatchChecks.Movie;
-            snapshot.Douban["1889243"] = new("1889243", "星际穿越", "entry", true, WatchChecks.Now, 5);
+            snapshot.Douban["1889243"] = new("1889243", "星际穿越 / Interstellar", "entry", true, WatchChecks.Now, 5);
             snapshot.Imdb["tt0111161"] = new("tt0111161", "肖申克的救赎", "movie", true, WatchChecks.Now.AddDays(-2), 9);
             var catalog = WatchChecks.Movies();
             catalog.Titles["Movie:90"] = new(Kind.Movie, 90, "肖申克的救赎", 1994, Imdb: "tt0111161");
@@ -45,6 +45,13 @@ internal static class WatchUiChecks
                 snapshot.Trakt[ep.Key] = new(ep, WatchChecks.Now.AddDays(-n - 3));
                 snapshot.Imdb[ep.Imdb!] = new(ep.Imdb!, ep.Title, "episode", true, WatchChecks.Now.AddDays(-n - 3), 8);
             }
+            var season = new Media(Kind.Season, 6001, "分季示例", 2020, 97, 2);
+            var missing = Enumerable.Range(1, 3).Select(n =>
+                new Media(Kind.Episode, 6050+n, season.Title, 2020, 97, 2, n, Aired: WatchChecks.Now.AddDays(-70+n*7))).ToArray();
+            foreach (var episode in missing) snapshot.Trakt[episode.Key] = new(episode, WatchChecks.Now.AddDays(-3), "tt9000000");
+            catalog.Shows[97] = new(97, season.Title, "tt9000000", true, [new(season, missing, 3)], WatchChecks.Now);
+            catalog.EpisodeIds["tt9000000"] = new(WatchChecks.Now, missing.Select(e => new ExternalEpisode(
+                $"tt700{e.Id}", 1, e.Episode+24, DateOnly.FromDateTime(e.Aired!.Value.UtcDateTime))).ToArray());
             storage.Save(snapshot);
             storage.Save(snapshot.Accounts, catalog);
             storage.Activate(snapshot.Accounts);
@@ -53,17 +60,42 @@ internal static class WatchUiChecks
             Render(window, 1040, 720, folder, "review");
             var content = (DependencyObject)window.Content;
             var table = Find<DataGrid>(content).Single();
-            check(table.Items.Count == 1203 && Find<DataGridRow>(table).Count() < 50, "virtualize preview rows");
+            check(table.Items.Count == 1207 && Find<DataGridRow>(table).Count() < 50, "virtualize preview rows");
+            var review = window.ReviewDialog(controller.View!,controller.View!.Rows.SelectMany(row => row.Tasks).ToArray());
+            Render(review, 690, 710, folder, "confirm");
+            var confirm = (DependencyObject)review.Content;
+            var summaries = Find<ListBox>(confirm).Single();
+            var toggle = Find<CheckBox>(confirm).Single(c => c.Content.ToString()!.StartsWith("包含 "));
+            check(toggle.IsChecked == false && summaries.Items.Count==4, "bulk review defaults to direct mappings only");
+            toggle.IsChecked = true;
+            toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            check(summaries.Items.Count==7, "separate opt-in includes the three cross-season episode actions");
+            review.Close();
+            var dbFilter = Find<Button>(content).Single(button =>
+                System.Windows.Automation.AutomationProperties.GetName(button) == "筛选豆瓣已看");
+            dbFilter.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            check(table.Items.Count == 1 && ((WatchLine)table.Items[0]).Row.Douban &&
+                Find<Button>(content).Any(b => Equals(b.Content, "同步筛选结果") && b.IsEnabled),
+                "source filter limits preview and bulk action to the selected library");
+            dbFilter.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            check(table.Items.Count == 1207, "the same source button clears its filter");
             table.SelectedIndex = 0;
             var exclude = Find<Button>(content).Single(button => Equals(button.Content, "排除"));
             exclude.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             check(controller.View!.Rows.Count(row => row.Excluded) == 1, "exclude a preview row locally");
+            Find<TextBox>(content).Single().Text = "Interstellar";
+            check(table.Items.Count == 1 && ((WatchLine)table.Items[0]).Row.Key == movie.Key,
+                "search by an alternate title from another service");
             Find<TextBox>(content).Single().Text = "tt0111161";
             check(table.Items.Count == 1 && ((WatchLine)table.Items[0]).Row.Key == "Movie:90", "filter by IMDb ID");
             Find<TextBox>(content).Single().Text = "";
             window.Close();
             var small = new WatchWindow(controller, () => { });
             Render(small, 822, 525, folder, "small");
+            var root = (DependencyObject)small.Content;
+            var manual = Find<Button>(root).Single(button => Equals(button.Content, "需确认 3"));
+            manual.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            check(Find<DataGrid>(root).Single().Items.Count==3, "the review tab isolates inferred episode links");
             small.Close();
         }
         finally { dir.Delete(true); }

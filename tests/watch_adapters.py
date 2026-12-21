@@ -23,6 +23,15 @@ class ImdbApi:
         user = {'profile': {'userId': 'viewer'}}
         if name == 'WatchHistory':
             return dict(user=user, userWatchedTitles=dict(total=0, edges=[], pageInfo=dict(hasNextPage=False)))
+        if name == 'SeriesEpisodes':
+            assert 'series' in query and 'releaseDate' in query
+            title_id = inputs['id']
+            series = dict(series=dict(id=title_id), displayableEpisodeNumber=dict(
+                displayableSeason=dict(season='2'), episodeNumber=dict(episodeNumber='9')))
+            episode = dict(id='tt1122334', titleType=dict(id='tvEpisode'), series=series,
+                           releaseDate=dict(year=2025, month=2, day=4))
+            page = dict(total=1, edges=[dict(node=episode)], pageInfo=dict(hasNextPage=False))
+            return dict(user=user, title=dict(id=title_id, titleType=dict(id='tvSeries'), episodes=dict(episodes=page)))
         if name == 'WatchTitle':
             return dict(user=user, title=dict(id=inputs['id'], titleType=dict(id='movie'),
                 titleText=dict(text='Example'), userRating=dict(value=self.score),
@@ -88,6 +97,16 @@ class AdapterTest(unittest.TestCase):
             path = folder / 'offline.py'
             path.write_bytes((BRIDGE / 'Imdb.py').read_bytes())
             self.exercise([sys.executable, '-S', str(path)], 'tt1234567')
+            query = dict(op='episodes', id='tt1234567', owner=OWNER)
+            commands = [query, dict(query, owner='old'), dict(query, op='write', parent='tt8888888',
+                                                             kind='movie', add=True, season=2, episode=9)]
+            tests = subprocess.run([sys.executable, '-S', str(path)],
+                                   input=''.join(json.dumps(x) + '\n' for x in commands),
+                                   text=True, capture_output=True, check=True, timeout=10)
+            catalog, other, rejected = map(json.loads, tests.stdout.splitlines())
+            self.assertEqual(catalog['data'], dict(parent=query['id'], total=1, cursor=None, owner=OWNER, items=[
+                dict(id='tt1122334', season=2, episode=9, date='2025-02-04')]))
+            self.assertEqual([other['error'], rejected['error']], ['account', 'mapping'])
 
     def test_douban(self):
         with tempfile.TemporaryDirectory() as temp:

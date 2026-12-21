@@ -26,7 +26,9 @@ MCP 工具名在命令前加 `bmhtrakt_`，单词之间用下划线。例如 `ra
 | `sync last` | 获取上次手动同步的摘要和明细。 |
 | `watch scan` | 从 1.5.0 起，后台只读扫描豆瓣、Trakt 和 IMDb。加 `--resolve false` 跳过额外的编号查询，仍会读取三端历史。 |
 | `watch status` | 查询扫描进度、上次读取时间、三端条数、待同步操作数、待匹配数、错误和警告。 |
-| `watch list --filter pending` | 读取本机预览。支持 `all`、`pending`、`match`、`failed`、`excluded`、`done` 和分页参数。 |
+| `watch episodes` | 从 1.5.2 起，使用已有预览补查 IMDb 单集目录，保留原始扫描时间。没有预览时返回 `no_preview`。 |
+| `watch list --filter pending` | 读取本机预览。支持 `all`、`pending`、`review`、`match`、`failed`、`excluded`、`done` 和分页参数。 |
+| `watch list --source douban --kind movie --filter pending` | 筛选豆瓣已看但尚未补齐的电影。`source` 可选 `douban`、`trakt`、`imdb` 或 `all`，`kind` 可选 `movie`、`episode`、`season`、`unknown` 或 `all`。 |
 | `ratings list` | 读取最近七天的待评分项目及各平台已确认的分数和分制。 |
 | `ratings check --key KEY` | 在实际同步模式下查询尚未确认的个人评分，更新本地记录。`partial` 时查看 `pendingChecks`。不提交评分。 |
 | `matches list` · `matches set --key KEY --trakt ID或链接` | 列出待匹配条目，或验证并保存 Trakt 映射。 |
@@ -40,6 +42,8 @@ MCP 工具名在命令前加 `bmhtrakt_`，单词之间用下划线。例如 `ra
 ## 跨平台预览
 
 先用 `bmhtrakt_status` 核对实际运行版本，再用 `bmhtrakt_watch_scan` 启动扫描。`started` 只表示已启动。通过 `bmhtrakt_watch_status` 等到 `busy=false`，检查 `error` 和 `warning`。扫描中可能看到上次结果或阶段性匹配。单个平台的历史不完整时保留上次完整预览。可用 `bmhtrakt_watch_list` 和 `{"filter":"match","limit":20,"offset":0}` 查看明细，其中包含观看记录和评分。只需要汇总时使用 `watch_status`。
+
+如果已经有完整预览，只需要查缺失的单集编号，可调用 `bmhtrakt_watch_episodes`。该操作仅联网读取 IMDb 单集目录。之前全量扫描的警告会保留。`review` 是 `pending` 中包含待人工确认的行数，分季推断产生的操作默认不会选中。`match` 表示仍需补充编号或确认范围的条目，可能也有部分目标已匹配。各筛选数量不能直接相加。
 
 通过 `bmhtrakt_open` 和 `{"view":"watch"}` 打开预览。人工校对、排除、确认写入及启用跨平台自动同步由用户在窗口操作。`schedule_set` 控制爆米花扫描间隔，跨平台同步间隔在「同步设置」中单独配置。两个流程均遵循应用的预览模式。
 

@@ -13,7 +13,7 @@ internal sealed partial class WatchWindow
     private Window Dialog(string title, int width, Panel body)
     {
         var window = ui.Window("BmhTrakt · " + title, width, Math.Min(SystemParameters.WorkArea.Height, 760), body);
-        window.Owner = this;
+        if (IsLoaded) window.Owner = this;
         window.WindowStartupLocation = WindowStartupLocation.CenterOwner;
         body.Children.Add(ui.Label(title, 23));
         return window;
@@ -30,14 +30,25 @@ internal sealed partial class WatchWindow
         var operations = rows.Where(r => r.Pending).SelectMany(r => r.Tasks)
             .Where(t => !onlyQueue || view.Journal.Approved.Contains(t.Key)).ToArray();
         if (operations.Length == 0) return;
+        ReviewDialog(view, operations).ShowDialog();
+    }
+
+    internal Window ReviewDialog(WatchView view, WatchOperation[] operations)
+    {
         var body = ui.Body();
         var window = Dialog("确认跨平台同步", 710, body);
         body.Children.Add(ui.Label("写入前会重新读取三端记录，跳过已看作品并保留已有评分。", muted: true));
         var switches = new Dictionary<RatingSite, CheckBox>();
+        var reviewCount = operations.Count(t => t.ManualReview);
+        var includeReview = Option($"包含 {reviewCount} 项按连续首播日推断的跨季对应", false);
+        if (reviewCount > 0)
+        {
+            body.Children.Add(includeReview);
+            body.Children.Add(ui.Label("两端分季、集数或集号不完全相同。请在「需确认」中核对 IMDb 季集号，确认后才勾选。", 13, true));
+        }
         foreach (var group in operations.GroupBy(t => t.Site))
         {
-            var toggle = Option($"{group.Key.Name()}　新增已看 {group.Count(t => t.AddWatch)} 项　" +
-                $"补齐评分 {group.Count(t => t.Rating.HasValue)} 项", true);
+            var toggle = Option(group.Key.Name(), true);
             body.Children.Add(toggle);
             switches.Add(group.Key, toggle);
         }
@@ -64,9 +75,17 @@ internal sealed partial class WatchWindow
         controls.Children.Add(yes);
         controls.Children.Add(cancel);
         body.Children.Add(controls);
-        WatchOperation[] Picked() => operations.Where(task => switches[task.Site].IsChecked == true).ToArray();
+        bool Included(WatchOperation t) => !t.ManualReview || includeReview.IsChecked == true;
+        WatchOperation[] Picked() => operations.Where(task => Included(task) && switches[task.Site].IsChecked == true).ToArray();
         void Render()
         {
+            foreach (var (site, toggle) in switches)
+            {
+                var available = operations.Where(t => t.Site == site && Included(t)).ToArray();
+                toggle.Content = $"{site.Name()}　新增已看 {available.Count(t => t.AddWatch)} 项　" +
+                    $"补齐评分 {available.Count(t => t.Rating.HasValue)} 项";
+                toggle.IsEnabled = available.Length != 0;
+            }
             var chosen = Picked();
             list.ItemsSource = chosen.Select(t => $"{t.Media.Label}    ·    {t.Action}" +
                 (t.AddWatch && t.Site == RatingSite.Trakt ? $"    ·    {t.At?.ToLocalTime().ToString("yyyy-MM-dd") ?? "日期未知"}" : "")).ToArray();
@@ -74,6 +93,7 @@ internal sealed partial class WatchWindow
             yes.IsEnabled = chosen.Length != 0;
         }
         foreach (var checkbox in switches.Values) checkbox.Click += (_, _) => Render();
+        includeReview.Click += (_, _) => Render();
         Render();
         yes.Click += (_, _) =>
         {
@@ -82,7 +102,7 @@ internal sealed partial class WatchWindow
             window.Close();
             sync.Start(requested: keys, resolve: false);
         };
-        window.ShowDialog();
+        return window;
     }
 
     private void Options()

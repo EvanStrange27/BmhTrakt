@@ -58,6 +58,7 @@ internal sealed class WatchCatalog
 {
     public Dictionary<string, Media> Titles { get; init; } = new();
     public Dictionary<int, WatchShow> Shows { get; init; } = new();
+    public Dictionary<string, ImdbEpisodeList> EpisodeIds { get; init; } = new();
     public Dictionary<string, WatchTitle> Details { get; init; } = new();
     public Dictionary<string, DateTimeOffset> Misses { get; init; } = new();
     public Dictionary<string, WatchBinding> Confirmed { get; init; } = new();
@@ -95,15 +96,20 @@ internal sealed class WatchJournal
 }
 
 internal sealed record WatchOperation(Media Media, RatingSite Site, string Id, bool AddWatch, DateTimeOffset? At,
-    int? Rating, bool Private, string Origin, string? ExpectedImdb = null, int? ExpectedCount = null)
+    int? Rating, bool Private, string Origin, string? ExpectedImdb = null, int? ExpectedCount = null,
+    EpisodeMatch? Link = null, bool SeasonReview = false)
 {
     public string Target => Site + "/" + Id;
+    public bool ManualReview => SeasonReview || Link?.BySequence == true;
     // An approval never survives a change of target, action, score, visibility or mapping.
     public string Key => $"{Media.Key}|{Target}|{AddWatch}|{Rating}|{Private}|{Origin}|{ExpectedImdb}/{ExpectedCount}|" +
+        (Link is not null ? $"{Link.Series}/{Link.Title.Season}/{Link.Title.Episode}/{Link.BySequence}|" :
+            SeasonReview ? "review|" : "") +
         (Site == RatingSite.Trakt && AddWatch ? At?.ToUnixTimeSeconds() : null);
     public string? RatingOnlyKey => AddWatch && Rating.HasValue ? (this with { AddWatch = false }).Key : null;
     public string Action => Site.Name() + (AddWatch ? " 标记已看" : "") +
-        (Rating.HasValue ? $" 评 {Rating}/{Site.Stars(10)}" : "");
+        (Rating.HasValue ? $" 评 {Rating}/{Site.Stars(10)}" : "") +
+        (Link is not null ? " · " + Link.Note : SeasonReview ? " · 包含跨季对应的单集，需手动确认" : "");
 }
 
 internal sealed record WatchRow(string Key, string Title, Media? Media, string? ImdbId, string? DoubanId,
@@ -113,6 +119,7 @@ internal sealed record WatchRow(string Key, string Title, Media? Media, string? 
 {
     public bool NeedsMatch => Issue is not null;
     public bool Pending => Tasks.Count > 0 && !Excluded;
+    public bool Review => Pending && Tasks.Any(task => task.ManualReview);
     public bool Group => Media?.Kind == Kind.Season && (!Trakt || !Imdb) || Key.StartsWith("I:", StringComparison.Ordinal) && Scope is not null;
     public bool Done => !Group && !Pending && !Excluded && !NeedsMatch && Failure is null;
     public string Reason => Excluded ? "已排除" : Failure ?? Issue ?? (Pending ? "待同步" : "已同步");

@@ -29,6 +29,8 @@ internal sealed record WatchTitle(string Id, string Title, string Kind, bool Wat
 internal sealed record WatchPage(string Owner, int Total, WatchTitle[] Items, string? Cursor);
 internal sealed record WatchList(string Owner, Dictionary<string, WatchTitle> Items);
 internal sealed record WatchReceipt(string Id, bool Watched, int? Rating);
+internal sealed record ExternalEpisode(string Id, int? Season, int? Episode, DateOnly? Date);
+internal sealed record EpisodeIdPage(string Owner, string Parent, int Total, ExternalEpisode[] Items, string? Cursor);
 
 internal sealed class WatchFailure(string message, bool halt = true) : Exception(message)
 {
@@ -154,13 +156,36 @@ internal sealed class WatchService(RatingSite site) : IDisposable
     public Task<WatchTitle?> SearchDoubanAsync(string imdb, string owner, CancellationToken stop) =>
         Request<WatchTitle>(new { op = "search", imdb, owner }, stop);
 
+    public async Task<ExternalEpisode[]> EpisodesAsync(string id, string owner, CancellationToken stop)
+    {
+        var episodes = new Dictionary<string, ExternalEpisode>();
+        var cursors = new HashSet<string>();
+        var bad = new WatchFailure("IMDb 单集目录不完整。", false);
+        int? total = null;
+        string? cursor = null;
+        do
+        {
+            var page = await Request<EpisodeIdPage>(new { op = "episodes", id, owner, cursor }, stop) ?? throw bad;
+            total ??= page.Total;
+            if (page.Owner != owner || page.Parent != id || page.Total != total || total < 0 ||
+                page.Items is null || (page.Items.Length == 0 && total != 0)) throw bad;
+            foreach (var item in page.Items)
+                if (RatingSites.ImdbTitle(item.Id) is null || !episodes.TryAdd(item.Id, item)) throw bad;
+            cursor = page.Cursor;
+            if (cursor is not null && (episodes.Count >= total || cursor.Length == 0 || !cursors.Add(cursor))) throw bad;
+        } while (cursor is not null);
+        if (total != episodes.Count) throw bad;
+        return episodes.Values.ToArray();
+    }
+
     public async Task<WatchReceipt> WriteAsync(WatchOperation task, string owner, CancellationToken stop)
     {
         var result = await Request<WatchReceipt>(new
         {
             op = "write", id = task.Id, owner, rating = task.Rating, @private = task.Private, add = task.AddWatch,
             kind = task.Media.Kind switch { Kind.Episode => "episode", Kind.Season => "series", _ => "movie" },
-            expected = task.ExpectedImdb, count = task.ExpectedCount
+            expected = task.ExpectedImdb, count = task.ExpectedCount, parent = task.Link?.Series,
+            season = task.Link?.Title.Season, episode = task.Link?.Title.Episode
         }, stop);
         if (result is null || result.Id != task.Id || !result.Watched ||
             task.Rating.HasValue && !result.Rating.HasValue ||

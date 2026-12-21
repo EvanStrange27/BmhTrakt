@@ -18,6 +18,7 @@ internal sealed class WatchResolver(IWatchSession client, WatchSnapshot snapshot
 {
     private static string Num(int id) => id.ToString(CultureInfo.InvariantCulture);
     private readonly Dictionary<RatingSite, string> interruptions = new();
+    public IEnumerable<RatingSite> InterruptedSites => interruptions.Keys;
     private CancellationToken cancellation;
     public string? Warning => interruptions.Count == 0 ? null :
         "部分编号未核对，稍后重新扫描。" + string.Join(" ", interruptions.Values);
@@ -114,8 +115,9 @@ internal sealed class WatchResolver(IWatchSession client, WatchSnapshot snapshot
             if (catalog.Details.TryGetValue(d.Id, out var info))
             {
                 if (info.Other is not string imdb) continue;
-                if (info.Kind == "series") shows.Add(imdb);
-                else ids.Add(imdb);
+                // A Douban season may point to the premiere, not the show.
+                // Resolve its external ID to its actual Trakt type first.
+                ids.Add(imdb);
             }
             else if (index.ByDouban.TryGetValue(d.Id, out var link)) ids.Add(link.Imdb);
         }
@@ -141,6 +143,7 @@ internal sealed class WatchResolver(IWatchSession client, WatchSnapshot snapshot
 
         foreach (var cached in catalog.Shows.Values)
         {
+            if (cached.Imdb is not null && ids.Contains(cached.Imdb)) shows.Add(Num(cached.Id));
             if (cached.Imdb is not null) known.Add(cached.Imdb);
             foreach (var ep in cached.Seasons.SelectMany(s => s.Episodes))
                 if (ep.Imdb is not null) known.Add(ep.Imdb);
@@ -172,14 +175,6 @@ internal sealed class WatchResolver(IWatchSession client, WatchSnapshot snapshot
         var details = catalog.Details.Values.Select(d => d.Other).OfType<string>().ToHashSet();
         var missing = all.Select(m => m.Imdb!).Distinct().Where(id => !details.Contains(id) &&
             !index.ByImdb.ContainsKey(new(id))).ToArray();
-        for (int n = 0; n < missing.Length; n++)
-        {
-            string id = missing[n];
-            Step($"反查豆瓣编号 {n + 1} / {missing.Length}");
-            if (await Find(RatingSite.Douban, "I:" + id, () => client.SearchAsync(id)) is { } item && item.Other == id)
-                catalog.Details[item.Id] = item;
-        }
-
         // The same IMDb series can be used on multiple Douban pages. Verify the
         // episode count and ordinal in the planner, even with an exact ID.
         foreach (var show in catalog.Shows.Values.Where(s => s.Imdb is not null))
@@ -201,7 +196,40 @@ internal sealed class WatchResolver(IWatchSession client, WatchSnapshot snapshot
                 await LoadDetail(id);
             }
         }
+        // Optional reverse searches come after known subject IDs, and stop at
+        // the first service interruption rather than retrying every title.
+        for (int n = 0; n < missing.Length && !interruptions.ContainsKey(RatingSite.Douban); n++)
+        {
+            string id = missing[n];
+            Step($"反查豆瓣编号 {n + 1} / {missing.Length}");
+            if (await Find(RatingSite.Douban, "I:" + id, () => client.SearchAsync(id)) is { } item && item.Other == id)
+                catalog.Details[item.Id] = item;
+        }
+        await EnrichEpisodesAsync(Step);
         if (lookups != 0) save();
+    }
+
+    public async Task EnrichEpisodesAsync(Action<string> step)
+    {
+        // A series ID never implies a watched episode. Only fetch an episode
+        // directory for a source that actually needs an episode-level match.
+        var neededShows = snapshot.Imdb.Values.Where(t => t.Kind == "episode" && t.Parent is not null)
+            .Select(t => t.Parent!).Concat(catalog.Details.Values.Where(t => t.Kind == "series" && t.Other is not null &&
+                snapshot.Douban.ContainsKey(t.Id)).Select(t => t.Other!)).ToHashSet();
+        var gaps = catalog.Shows.Values.Where(show => RatingSites.ImdbTitle(show.Imdb) is not null &&
+            (!catalog.EpisodeIds.TryGetValue(show.Imdb!, out var cached) || cached.At < snapshot.At.AddDays(-7)) &&
+            show.Seasons.Any(group => group.Episodes.Any(ep => ep.Imdb is null &&
+                (snapshot.Trakt.ContainsKey(ep.Key) || neededShows.Contains(show.Imdb!) ||
+                 catalog.Confirmed.ContainsKey(group.Season.Key)))))
+            .Select(show => show.Imdb!).Distinct().ToArray();
+        for (int n = 0; n < gaps.Length; n++)
+        {
+            var id = gaps[n];
+            if (interruptions.ContainsKey(RatingSite.Imdb)) break;
+            step($"交叉核对 IMDb 单集编号 {n + 1} / {gaps.Length}");
+            var list = await Find(RatingSite.Imdb, "E:" + id, async () => (ExternalEpisode[]?)await client.EpisodesAsync(id));
+            if (list is not null) catalog.EpisodeIds[id] = new(snapshot.At, list);
+        }
     }
 
     internal static (string Slug, int? Season, int? Episode) ParseTrakt(string value)
@@ -261,6 +289,13 @@ internal sealed class WatchResolver(IWatchSession client, WatchSnapshot snapshot
         {
             i = await client.DetailAsync(RatingSite.Imdb, imdb);
             var expected = media.Kind == Kind.Season ? show?.Imdb : media.Imdb;
+            if (media.Kind == Kind.Episode && media.ShowId is int parent && catalog.Shows.TryGetValue(parent, out var series))
+            {
+                var direct = series.Seasons.SelectMany(s => s.Episodes).FirstOrDefault(e => e.Id == media.Id);
+                expected = direct?.Imdb ?? snapshot.Trakt.GetValueOrDefault(media.Key)?.Media.Imdb;
+                if (series.Imdb is not null && i?.Parent != series.Imdb)
+                    throw new WatchFailure("IMDb 单集所属的剧集与 Trakt 不符。");
+            }
             if (i?.Id != imdb || i.Kind != kind || expected is not null && expected != imdb)
                 throw new WatchFailure("IMDb 作品类型或剧集编号不匹配。");
         }

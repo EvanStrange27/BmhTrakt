@@ -20,7 +20,7 @@ internal sealed record WatchLine(WatchRow Row)
     public string Trakt => Mark(Row.Trakt, Row.TraktRating, Row.Media?.Key);
     public string Imdb => Mark(Row.Imdb, Row.ImdbRating, Row.ImdbId);
     public string State => Row.Excluded ? "已排除" : Row.Failure is not null ? "同步失败" :
-        Row.Pending ? (Row.NeedsMatch ? "部分待同步" : "待同步") : Row.NeedsMatch ? "待匹配" :
+        Row.Review ? "需确认" : Row.Pending ? (Row.NeedsMatch ? "部分待同步" : "待同步") : Row.NeedsMatch ? "待匹配" :
         Row.Group ? (Row.Media is null ? "已选季度" : "查看单集") : "已同步";
     public string Info => Row.Detail;
     private static string Mark(bool watched, int? rating, string? id) =>
@@ -34,11 +34,14 @@ internal sealed partial class WatchWindow : Window
     private readonly Action settings;
     private readonly Dictionary<string, TextBlock> totals = new();
     private readonly Dictionary<string, (Button Button, string Title)> tabs = new();
+    private readonly Dictionary<string, (Button Button, Border Card, TextBlock Hint)> sources = new();
+    private string sourceFilter = "all", kindFilter = "all";
+    private WatchRow[] visible = [];
     private readonly TextBox search;
     private readonly DataGrid table;
     private readonly TextBlock message, empty, detail, footer;
     private readonly ProgressBar progress;
-    private readonly Button scan, apply, pause, match, exclude, options, retry, selected;
+    private readonly Button scan, apply, pause, match, exclude, options, retry, selected, episodes;
     private string filter = "all";
 
     public WatchWindow(WatchController controller, Action openSettings)
@@ -69,7 +72,18 @@ internal sealed partial class WatchWindow : Window
         scan = ui.Button("扫描全部记录", (_, _) => sync.Start());
         options = ui.Button("同步设置", (_, _) => Options());
         pause = ui.Button("暂停", (_, _) => sync.Cancel());
-        apply = ui.Button("同步全部待处理", (_, _) => Review(sync.View?.Rows ?? []), true);
+        apply = ui.Button("同步全部待处理", (_, _) => Review(visible), true);
+        var type = ui.Button("全部类型 ▾");
+        var menu = new ContextMenu { PlacementTarget = type, Placement = PlacementMode.Bottom };
+        foreach (var (key, name) in new[] { ("all", "全部类型"), ("movie", "电影"), ("episode", "单集"),
+                     ("season", "季度"), ("unknown", "未分类") })
+        {
+            var item = new MenuItem { Header = name };
+            item.Click += (_, _) => { kindFilter = key; type.Content = name + " ▾"; Filter(); };
+            menu.Items.Add(item);
+        }
+        type.Click += (_, _) => menu.IsOpen = true;
+        actions.Children.Add(type);
         actions.Children.Add(ui.Button("历史", (_, _) => History()));
         actions.Children.Add(options);
         actions.Children.Add(scan);
@@ -77,7 +91,7 @@ internal sealed partial class WatchWindow : Window
         actions.Children.Add(apply);
 
         var cards = new UniformGrid { Columns = 3, Margin = new Thickness(-5, 8, -5, 6) };
-        foreach (var name in new[] { "豆瓣", "Trakt", "IMDb" })
+        foreach (var (id, name) in new[] { ("douban", "豆瓣"), ("trakt", "Trakt"), ("imdb", "IMDb") })
         {
             var panel = new DockPanel();
             var count = ui.Label("未扫描", 18);
@@ -88,18 +102,32 @@ internal sealed partial class WatchWindow : Window
             var label = ui.Label(name, 16);
             label.VerticalAlignment = VerticalAlignment.Center;
             panel.Children.Add(label);
+            var filterHint = ui.Label("筛选", 12, muted: true);
+            filterHint.VerticalAlignment = VerticalAlignment.Center;
+            filterHint.Margin = new Thickness(10, 0, 0, 0);
+            panel.Children.Add(filterHint);
             panel.Children.Add(count);
             totals[name] = count;
             var card = ui.Card(panel);
             card.Margin = new Thickness(5, 2, 5, 2);
             card.Padding = new Thickness(15, 10, 15, 10);
-            cards.Children.Add(card);
+            var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+            var target = new Button
+            {
+                Content = card, Cursor = Cursors.Hand,
+                Template = new ControlTemplate(typeof(Button)) { VisualTree = presenter },
+                ToolTip = $"只看{name}已标记的作品和由此展开的单集，再次点击取消筛选。"
+            };
+            AutomationProperties.SetName(target, $"筛选{name}已看");
+            target.Click += (_, _) => { sourceFilter = sourceFilter == id ? "all" : id; Filter(); };
+            sources[id] = (target, card, filterHint);
+            cards.Children.Add(target);
         }
         top.Children.Add(cards);
 
         var tools = new DockPanel { Margin = new Thickness(0, 2, 0, 6) };
         var buttons = ui.Row();
-        foreach (var (key, label) in new[] { ("all", "全部"), ("pending", "待同步"), ("match", "待匹配"),
+        foreach (var (key, label) in new[] { ("all", "全部"), ("pending", "待同步"), ("review", "需确认"), ("match", "待匹配"),
             ("failed", "失败"), ("excluded", "排除"), ("done", "已同步") })
         {
             var b = ui.Button(label, (_, _) => { filter = key; Filter(); });
@@ -112,6 +140,8 @@ internal sealed partial class WatchWindow : Window
         search = ui.Input();
         search.Margin = new Thickness(0, 4, 0, 4);
         var hint = ui.Label("搜索片名或编号", muted: true);
+        hint.TextWrapping = TextWrapping.NoWrap;
+        hint.TextTrimming = TextTrimming.CharacterEllipsis;
         hint.IsHitTestVisible = false;
         hint.VerticalAlignment = VerticalAlignment.Center;
         hint.Margin = new Thickness(9, 0, 0, 0);
@@ -147,6 +177,9 @@ internal sealed partial class WatchWindow : Window
         edit.Children.Add(match);
         edit.Children.Add(exclude);
         edit.Children.Add(retry);
+        episodes = ui.Button("核对单集", (_, _) => sync.Start(episodesOnly: true));
+        episodes.ToolTip = "使用已有预览，只查 IMDb 单集目录，不重读三端历史。";
+        edit.Children.Add(episodes);
         edit.Children.Add(ui.Button("连接与登录", (_, _) => settings()));
         bottom.Children.Add(edit);
         message = ui.Label("");
@@ -219,6 +252,7 @@ internal sealed partial class WatchWindow : Window
             {
                 ("已排除", ui.Muted), ("已同步", dark ? Brushes.LightGreen : Brushes.SeaGreen),
                 ("待匹配", dark ? Brushes.Gold : Brushes.SaddleBrown),
+                ("需确认", dark ? Brushes.Gold : Brushes.SaddleBrown),
                 ("部分待同步", dark ? Brushes.Gold : Brushes.SaddleBrown),
                 ("待同步", dark ? Brushes.Plum : ui.Accent), ("同步失败", dark ? Brushes.Salmon : Brushes.Firebrick)
             })
@@ -254,15 +288,14 @@ internal sealed partial class WatchWindow : Window
         totals["豆瓣"].Text = Count(v?.Snapshot.Douban.Count);
         totals["IMDb"].Text = Count(v?.Snapshot.Imdb.Count);
         static string Count(int? count) => count.HasValue ? $"{count:N0} 条" : "未扫描";
-        foreach (var (key, tab) in tabs)
-            tab.Button.Content = v is null ? tab.Title : $"{tab.Title} {v.Rows.Count(row => WatchController.Matches(row, key))}";
         scan.Visibility = sync.Busy ? Visibility.Collapsed : Visibility.Visible;
         pause.Visibility = sync.Busy ? Visibility.Visible : Visibility.Collapsed;
-        apply.IsEnabled = sync.Live && !sync.Busy && v?.Rows.Any(row => row.Pending) == true;
         apply.Visibility = v is null ? Visibility.Collapsed : Visibility.Visible;
         scan.Background = v is null ? ui.Accent : ui.Surface;
         scan.Foreground = v is null ? Brushes.White : ui.Text;
         options.IsEnabled = v is not null && !sync.Busy;
+        episodes.IsEnabled = v is not null && !sync.Busy;
+        episodes.Visibility = v is null ? Visibility.Collapsed : Visibility.Visible;
         retry.IsEnabled = !sync.Busy && sync.Live && v is not null && v.Journal.Approved.Count > 0;
         progress.IsIndeterminate = sync.Busy;
         footer.Text = v is null ? "先登录三个账号，再扫描观看记录。首次扫描只生成预览。" :
@@ -284,21 +317,46 @@ internal sealed partial class WatchWindow : Window
 
     private void Filter()
     {
+        var term = search.Text.Trim();
+        var view = sync.View;
+        foreach (var (id, entry) in sources)
+        {
+            bool active = id == sourceFilter;
+            entry.Button.IsEnabled = view is not null;
+            entry.Card.BorderBrush = active ? ui.Accent : ui.Border;
+            entry.Hint.Text = view is null ? "" : active ? "已选 ×" : "筛选";
+            entry.Hint.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+        }
+        var scoped = (view?.Rows ?? []).Where(row => WatchController.InScope(row, sourceFilter, kindFilter) &&
+            (term.Length == 0 || SearchMatches(view!.Snapshot, row, term))).ToArray();
+        tabs["review"].Button.Visibility = view?.Rows.Any(r => r.Review) == true ? Visibility.Visible : Visibility.Collapsed;
+        if (tabs[filter].Button.Visibility == Visibility.Collapsed) filter = "all";
         foreach (var (id, tab) in tabs)
         {
+            tab.Button.Content = view is null ? tab.Title : $"{tab.Title} {scoped.Count(row => WatchController.Matches(row, id))}";
             tab.Button.Background = filter == id ? ui.Accent : ui.Surface;
             tab.Button.Foreground = filter == id ? Brushes.White : ui.Text;
         }
-        var term = search.Text.Trim();
-        var lines = (sync.View?.Rows ?? []).Where(row => WatchController.Matches(row, filter) &&
-            (term.Length == 0 || $"{row.Title} {row.Key} {row.DoubanId} {row.ImdbId}".Contains(term, StringComparison.OrdinalIgnoreCase)))
-            .Select(row => new WatchLine(row)).ToArray();
+        visible = scoped.Where(row => WatchController.Matches(row, filter)).ToArray();
+        apply.IsEnabled = sync.Live && !sync.Busy && visible.Any(row => row.Pending);
+        apply.Content = sourceFilter == "all" && kindFilter == "all" && filter == "all" && term.Length == 0 ?
+            "同步全部待处理" : "同步筛选结果";
+        var lines = visible.Select(row => new WatchLine(row)).ToArray();
         table.ItemsSource = lines;
         empty.Visibility = lines.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         empty.Text = sync.View is not null ? "没有符合条件的记录" :
             sync.Busy ? "正在读取三个平台的观看记录…" :
             "从豆瓣、Trakt 和 IMDb 汇总已看记录\n\n点击右上角「扫描全部记录」查看差异";
         SelectionChanged();
+    }
+
+    internal static bool SearchMatches(WatchSnapshot snapshot, WatchRow row, string term)
+    {
+        bool Has(string? text) => text?.Contains(term, StringComparison.OrdinalIgnoreCase) == true;
+        if (Has(row.Title) || Has(row.Key) || Has(row.DoubanId) || Has(row.ImdbId)) return true;
+        if (row.DoubanId is string db && Has(snapshot.Douban.GetValueOrDefault(db)?.Title)) return true;
+        return row.ImdbId is string id && snapshot.Imdb.TryGetValue(id, out var title) &&
+            (Has(title.Title) || Has(title.Original) || Has(title.Show));
     }
 
     private WatchRow[] Selection() => table.SelectedItems.Cast<WatchLine>().Select(line => line.Row).ToArray();

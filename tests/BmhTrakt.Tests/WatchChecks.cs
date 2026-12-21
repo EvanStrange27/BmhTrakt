@@ -71,9 +71,11 @@ internal static class WatchChecks
             "one confirmed binding disambiguates a collision");
 
         Seasons(check);
+        EpisodeAlignment(check);
         await Pages(check);
         await Engine(check);
         await Restart(check);
+        await CatalogOnly(check);
         await Trakt(check);
         await Mapping(check);
         check(WatchResolver.ParseTrakt("https://app.trakt.tv/shows/friends/seasons/3/episodes/2") == ("friends", 3, 2),
@@ -106,6 +108,14 @@ internal static class WatchChecks
         check(Tasks() is [{ Site: RatingSite.Imdb, Media.Id: 1 }], "one episode never marks Douban's season");
         data.Trakt[b.Key] = new(b, Now);
         check(Tasks().Count(t => t.Site == RatingSite.Douban && t.Id == db) == 1, "all Trakt episodes project to one Douban season");
+        cat.Details[db] = cat.Details[db] with { Other = a.Imdb };
+        check(Tasks().Single(t => t.Site == RatingSite.Douban).ExpectedImdb == a.Imdb,
+            "a direct premiere ID with the right season and length identifies a Douban season");
+        cat.Details[db] = cat.Details[db] with { Count = 3 };
+        check(Tasks().All(t => t.Site != RatingSite.Douban), "premiere ID with wrong episode count is insufficient");
+        cat.Details[db] = cat.Details[db] with { Count = 2, Other = b.Imdb };
+        check(Tasks().All(t => t.Site != RatingSite.Douban), "a non-premiere episode does not identify a season");
+        cat.Details[db] = cat.Details[db] with { Other = series };
         data.Trakt.Clear();
         data.Imdb[a.Imdb!] = IMDb(a);
         check(Tasks() is [{ Site: RatingSite.Trakt, Media.Id: 1 }], "IMDb episode propagates to Trakt");
@@ -119,6 +129,9 @@ internal static class WatchChecks
         var chosen = selection.IncludeEpisodes([selection.Rows.Single(r => r.Key == m.Key), selection.Rows.Single(r => r.Key == b.Key)]);
         check(chosen.Length == 3 && chosen.Sum(row => row.Tasks.Count) == 4,
             "selecting a season includes missing episodes without duplicating individually selected rows");
+        check(chosen.Count(row => WatchController.InScope(row, "douban", "episode")) == 2 &&
+            chosen.All(row => !WatchController.InScope(row, "imdb", "all")),
+            "source filter retains episodes expanded from Douban and respects media type");
         journal.Excluded.Add(m.Key);
         check(Tasks().Length == 0, "exclude the season to exclude its inferred watches");
         journal.Excluded.Clear();
@@ -140,6 +153,60 @@ internal static class WatchChecks
             "the original series stays available to select further seasons");
         journal.Excluded.Add("I:" + series);
         check(Tasks().Length == 0, "exclude the entire series to stop all derived seasons");
+    }
+
+    private static void EpisodeAlignment(Action<bool, string> check)
+    {
+        const string series = "tt0108778";
+        var m = new Media(Kind.Season, 111, "Example", 1994, 10, 2);
+        var firstDate = DateTimeOffset.Parse("1994-10-02T00:00:00Z");
+        var eps = Enumerable.Range(1, 4).Select(n => new Media(Kind.Episode, 300+n, "Example", 1994, 10, 2, n,
+            SeasonId: 111, Aired: firstDate.AddDays(7*n))).ToArray();
+        var group = new WatchSeason(m, eps, eps.Length);
+        var show = new WatchShow(10, "Example", series, true, [group], Now);
+        var ext = eps.Select(e => new ExternalEpisode($"tt1000{e.Id}", 2, e.Episode, DateOnly.FromDateTime(e.Aired!.Value.UtcDateTime))).ToArray();
+        var shifted = ext.Select(e => e with { Season = 1, Episode = e.Episode + 28 }).ToArray();
+        var exact = WatchEpisodeLinks.Match(show, ext);
+        check(exact.Count == 4 && exact.Values.All(t => !t.BySequence), "identical seasons and unique dates align");
+        var split = WatchEpisodeLinks.Match(show, shifted);
+        check(split.Count == 4 && split.Values.All(t => t.BySequence), "different numbering requires a verified sequence and manual review");
+        check(WatchEpisodeLinks.Match(show, shifted.Take(2).ToArray()).Count == 0,
+            "one or two coincident dates cannot establish a sequence");
+        check(WatchEpisodeLinks.Match(show, [.. shifted, new("tt1999999", 1, 88, ext[1].Date)]).Count == 0,
+            "two IMDb entries airing together cannot serve as anchors");
+        var sameDay = eps.Select(e => e.Episode == 3 ? e with { Aired = eps[1].Aired } : e).ToArray();
+        check(WatchEpisodeLinks.Match(show with { Seasons = [group with { Episodes = sameDay }] }, shifted).Count == 0,
+            "same-day Trakt episodes do not collapse into one IMDb watch");
+        var conflict = eps.Select(e => e.Episode == 3 ? e with { Imdb = ext[1].Id } : e).ToArray();
+        check(WatchEpisodeLinks.Match(show with { Seasons = [group with { Episodes = conflict }] }, shifted).Count == 0,
+            "known conflicting episode IDs overrule date-derived positions");
+        var snapshot = Empty();
+        foreach (var episode in eps) snapshot.Trakt[episode.Key] = new(episode, Now, series);
+        var catalog = new WatchCatalog();
+        catalog.Shows[show.Id] = show;
+        catalog.EpisodeIds[series] = new(Now, shifted);
+        var j = new WatchJournal { Options = new(Automatic: true) };
+        var view = WatchPlanner.Build(snapshot, catalog, j);
+        check(view.Rows.Count(row => WatchController.Matches(row,"review")) == 4 &&
+            WatchEngine.Select(view, null, true).Length == 0, "a newly observed differently numbered series cannot silently sync");
+        var one = view.Rows.First(r=>r.Review).Tasks.Single();
+        check(WatchEngine.Select(view, [one.Key], false) is [{ Site: RatingSite.Imdb, Link.BySequence: true }],
+            "only the reviewed target is accepted");
+        catalog.EpisodeIds[series] = new(Now.AddDays(-15), shifted);
+        check(WatchPlanner.Build(snapshot, catalog, j).Rows.All(row => !row.Pending), "stale proposals expire");
+        catalog.EpisodeIds[series] = new(Now, shifted);
+        snapshot.Trakt.Clear();
+        catalog.Details["1393859"] = new("1393859", "示例 第二季", "series", false, Other: series, Count: 4);
+        foreach (var ep in shifted)
+            snapshot.Imdb[ep.Id] = new(ep.Id,"Episode","episode",true, Now, Parent:series, Season:ep.Season, Episode:ep.Episode);
+        view = WatchPlanner.Build(snapshot, catalog, j);
+        check(view.Rows.Count(r => r.Review) == 5 && WatchEngine.Select(view, null, true).Length == 0,
+            "the inferred reverse direction also requires review for episodes and the corresponding Douban season");
+        catalog.EpisodeIds[series] = new(Now, ext);
+        snapshot.Imdb.Clear();
+        foreach (var episode in eps) snapshot.Trakt[episode.Key] = new(episode, Now, "tt9999999");
+        check(WatchPlanner.Build(snapshot, catalog, j).Rows.All(row => row.Tasks.All(t => t.Site != RatingSite.Imdb)),
+            "mismatched parent series never uses fallback identifiers");
     }
 
     private static async Task Pages(Action<bool, string> check)
@@ -293,6 +360,53 @@ internal static class WatchChecks
         finally { dir.Delete(true); }
     }
 
+    private static async Task CatalogOnly(Action<bool, string> check)
+    {
+        var dir = Directory.CreateTempSubdirectory("watch-catalog-");
+        try
+        {
+            using var store = new LocalStore(Path.Combine(dir.FullName, "state.sqlite"));
+            store.SetAccount(Accounts.Trakt);
+            var mock = new Session();
+            var engine = new WatchEngine(store, () => true, _ => mock);
+            var db = engine.Storage;
+            var baseline = await engine.RunAsync(false, null, false, _ => { }, default);
+            engine.Configure(baseline, new(Automatic: true));
+            mock.Data.Trakt[Movie.Key] = new(Movie, Now);
+            mock.Data.Douban["9876543210"] = Entry("9876543210");
+            mock.DetailError = new WatchFailure("豆瓣 · 访问受限。");
+            var limited = await engine.RunAsync(true, null, true, _ => { }, default);
+            check(limited.Journal.CatalogWarning is not null && limited.Journal.Approved.Count == 1 &&
+                mock.Writes is [{ Site: RatingSite.Imdb }], "optional metadata outage blocks delivery only to the unavailable service");
+            mock.DetailError = null;
+            mock.Data.Douban.Clear();
+            var retry = await engine.RunAsync(true, null, true, _ => { }, default);
+            check(retry.Journal.CatalogWarning is null && retry.Journal.Approved.Count == 0 &&
+                mock.Writes is [{ Site: RatingSite.Imdb }, { Site: RatingSite.Douban }],
+                "recovered services process only the missed action");
+            var m = new Media(Kind.Season, 11, "A", 1994, 10, 1);
+            var ep = new Media(Kind.Episode, 1, "A", 1994, 10, 1, 1, Aired: Now);
+            var snapshot = Empty();
+            snapshot.Trakt[ep.Key] = new(ep, Now, "tt1111111");
+            db.Save(snapshot);
+            var cat = new WatchCatalog();
+            cat.Shows[10] = new(10, "A", "tt1111111", true, [new(m,[ep],1)],Now);
+            db.Save(Accounts, cat);
+            mock.StopReading = true;
+            mock.DetailError = new WatchFailure("No other service reads allowed");
+            mock.Episodes = [new("tt1101111",1,1,DateOnly.FromDateTime(Now.UtcDateTime))];
+            var updated = await engine.ResolveEpisodesAsync(_ => { }, default);
+            check(updated.Rows.Single(r => r.Key == ep.Key).ImdbId == "tt1101111" &&
+                updated.Snapshot.At == snapshot.At && db.Load()!.Snapshot.FullAt == snapshot.FullAt &&
+                mock.Writes.Count == 2 && mock.EpisodeQueries == 1 &&
+                updated.Journal.PriorSignals.SetEquals(retry.Journal.PriorSignals),
+                "catalog-only scan preserves history, schedule baseline and consent without reading the three libraries");
+            await engine.ResolveEpisodesAsync(_ => { }, default);
+            check(mock.EpisodeQueries == 1, "recent episode metadata is reused");
+        }
+        finally { dir.Delete(true); }
+    }
+
     private static async Task Mapping(Action<bool, string> check)
     {
         var mock = new Session();
@@ -328,6 +442,9 @@ internal static class WatchChecks
         public RatingSite? Fail;
         public bool StopReading;
         public Exception? LookupError;
+        public Exception? DetailError;
+        public ExternalEpisode[] Episodes = [];
+        public int EpisodeQueries;
         public void Dispose() { }
         public void Bind(WatchAccounts profile) { }
         public Task<WatchSnapshot> ScanAsync(WatchSnapshot? prior, bool ratings) =>
@@ -337,9 +454,15 @@ internal static class WatchChecks
             Task.FromResult<WatchLookup?>(imdb == Movie.Imdb ? new(Movie) : null) : throw LookupError;
         public Task<Media> MovieAsync(string slug) => Task.FromResult(Movie);
         public Task<WatchShow> ShowAsync(string slug) => throw new InvalidOperationException();
-        public Task<WatchTitle?> DetailAsync(RatingSite site, string id) => Task.FromResult<WatchTitle?>(site == RatingSite.Imdb ?
-            IMDb(Movie) : Entry(id) with { Kind = "movie", Other = Movie.Imdb });
+        public Task<WatchTitle?> DetailAsync(RatingSite site, string id) => DetailError is null ?
+            Task.FromResult<WatchTitle?>(site == RatingSite.Imdb ?
+                IMDb(Movie) : Entry(id) with { Kind = "movie", Other = Movie.Imdb }) : throw DetailError;
         public Task<WatchTitle?> SearchAsync(string imdb) => Task.FromResult<WatchTitle?>(null);
+        public Task<ExternalEpisode[]> EpisodesAsync(string imdb)
+        {
+            EpisodeQueries++;
+            return Task.FromResult(Episodes);
+        }
         public Task<WatchReceipt> WriteAsync(WatchOperation op)
         {
             Writes.Add(op);

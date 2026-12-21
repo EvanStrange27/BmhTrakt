@@ -16,6 +16,7 @@ internal interface IWatchSession : IDisposable
     Task<WatchShow> ShowAsync(string slug);
     Task<WatchTitle?> DetailAsync(RatingSite site, string id);
     Task<WatchTitle?> SearchAsync(string imdb);
+    Task<ExternalEpisode[]> EpisodesAsync(string imdb);
     Task<WatchReceipt> WriteAsync(WatchOperation task);
 }
 
@@ -100,6 +101,12 @@ internal sealed class WatchSession(LocalStore store, SyncRunner runner, TraktCli
     {
         Guard(false);
         return douban.SearchDoubanAsync(id, accounts!.Douban, stop);
+    }, stop);
+
+    public Task<ExternalEpisode[]> EpisodesAsync(string id) => Locked(RatingSite.Imdb, () =>
+    {
+        Guard(false);
+        return imdb.EpisodesAsync(id, accounts!.Imdb, stop);
     }, stop);
 
     public Task<WatchReceipt> WriteAsync(WatchOperation task)

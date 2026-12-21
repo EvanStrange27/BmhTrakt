@@ -1,4 +1,5 @@
 """Small JSON-lines adapter for the installed imdb-personal-mcp environment."""
+import datetime
 import hashlib
 import json
 import re
@@ -30,6 +31,24 @@ TITLE = """query WatchTitle($id: ID!) {
 MARK = """mutation MarkTitle($id: ID!) {
   addWatchedTitle(titleId: $id) { success }
 }"""
+EPISODES = """query SeriesEpisodes($id: ID!, $after: ID) {
+  %s
+  title(id: $id) {
+    id titleType { id }
+    episodes {
+      episodes(first: 100, after: $after) {
+        total pageInfo { hasNextPage endCursor }
+        edges { node {
+          id titleType { id } releaseDate { year month day }
+          series {
+            series { id }
+            displayableEpisodeNumber { displayableSeason { season } episodeNumber { episodeNumber } }
+          }
+        } }
+      }
+    }
+  }
+}""" % OWNER
 
 
 def check(ok, code='schema'):
@@ -83,7 +102,41 @@ def read(api, req):
     return item(t, t['userWatchedStatus'])
 
 
+def episodes(api, req):
+    parent = req['id']
+    check(re.fullmatch(r'tt[0-9]{5,12}', parent))
+    data = api._graphql(EPISODES, {'id': parent, 'after': req.get('cursor')}, 'SeriesEpisodes')
+    owner = identity(data, req)
+    title = data.get('title')
+    check(title and title['id'] == parent and
+          title['titleType']['id'] in ('tvSeries', 'tvMiniSeries'), 'mapping')
+    page = (title.get('episodes') or {}).get('episodes')
+    check(page and 'total' in page, 'missing')
+    result = []
+    for edge in page['edges']:
+        node = edge.get('node') or {}
+        series = node.get('series') or {}
+        check((series.get('series') or {}).get('id') == parent and
+              (node.get('titleType') or {}).get('id') == 'tvEpisode', 'mapping')
+        pos = series.get('displayableEpisodeNumber') or {}
+        release = node.get('releaseDate') or {}
+        try:
+            date = datetime.date(release['year'], release['month'], release['day']).isoformat()
+        except (TypeError, ValueError, KeyError):
+            date = None
+        result.append(dict(id=node['id'], date=date,
+                           season=number((pos.get('displayableSeason') or {}).get('season')),
+                           episode=number((pos.get('episodeNumber') or {}).get('episodeNumber'))))
+    paging = page['pageInfo']
+    check(isinstance(paging['hasNextPage'], bool) and
+          (not paging['hasNextPage'] or paging['endCursor']), 'mapping')
+    return dict(owner=owner, parent=parent, total=page['total'], items=result,
+                cursor=paging['endCursor'] if paging['hasNextPage'] else None)
+
+
 def handle(api, req):
+    if req['op'] == 'episodes':
+        return episodes(api, req)
     if req['op'] == 'history':
         data = api._graphql(HISTORY, {'first': req['limit'], 'after': req.get('cursor')}, 'WatchHistory')
         owner = identity(data, req)
@@ -106,6 +159,9 @@ def handle(api, req):
         return before
     check(req.get('owner') and req.get('kind') in ('movie', 'episode') and
           before['kind'] == req['kind'], 'mapping')
+    if req.get('parent'):
+        check(before['parent'] == req['parent'] and before['season'] == req.get('season') and
+              before['episode'] == req.get('episode'), 'mapping')
     check(req.get('add') is True or before['watched'], 'verify')
     score = req.get('rating')
     check(score is None or type(score) is int and 1 <= score <= 10)

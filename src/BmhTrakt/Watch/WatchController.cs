@@ -128,18 +128,19 @@ internal sealed class WatchController
         Start(automatic: true);
     }
 
-    public void Start(bool automatic = false, HashSet<string>? requested = null, bool resolve = true)
+    public void Start(bool automatic = false, HashSet<string>? requested = null, bool resolve = true, bool episodesOnly = false)
     {
         if (Busy || exit.IsCancellationRequested) return;
-        running = RunAsync(automatic, requested, resolve);
+        running = RunAsync(automatic, requested, resolve, episodesOnly);
     }
 
-    private async Task RunAsync(bool automatic, HashSet<string>? requested, bool resolve)
+    private async Task RunAsync(bool automatic, HashSet<string>? requested, bool resolve, bool episodesOnly)
     {
         using var active = CancellationTokenSource.CreateLinkedTokenSource(exit);
         work = active;
         Writing = automatic || requested is not null;
-        Message = Writing ? "写入前重新核对三个账号和观看记录…" : "开始读取观看记录…";
+        Message = episodesOnly ? "正在用已有预览核对 IMDb 单集目录…" :
+            Writing ? "写入前重新核对三个账号和观看记录…" : "开始读取观看记录…";
         Error = null;
         Changed?.Invoke();
         try
@@ -152,17 +153,20 @@ internal sealed class WatchController
                 loaded = true;
                 Changed?.Invoke();
             });
-            var result = await Task.Run(() => engine.RunAsync(automatic, requested, resolve, Report, active.Token, Preview));
+            var result = await Task.Run(() => episodesOnly ? engine.ResolveEpisodesAsync(Report, active.Token) :
+                engine.RunAsync(automatic, requested, resolve, Report, active.Token, Preview));
             var failures = result.Rows.Count(r => r.Failure is not null);
             var matches = result.Rows.Count(r => r.NeedsMatch && !r.Excluded);
             Message = Writing ? $"本轮完成，仍有 {result.Rows.Count(r => r.Pending)} 行待同步，{failures} 行失败。" :
+                episodesOnly ? $"单集目录核对完成，{result.Rows.Count(r => r.Review)} 行需确认。未写入平台。" :
                 $"预览完成，{matches} 行待匹配。未向平台写入。";
-            if (result.Journal.CatalogWarning is string warning) Message += " " + warning;
+            if (result.Journal.CatalogWarning is string warning) Message += (episodesOnly ? " 上次全量扫描时，" : " ") + warning;
             view = result;
             loaded = true;
             if (automatic)
             {
                 if (failures > 0) Notify($"{failures} 行操作未完成，点此查看并重试。");
+                else if (result.Journal.CatalogWarning is { } issue) Notify(issue);
                 else if (matches > (previous?.Rows.Count(r => r.NeedsMatch && !r.Excluded) ?? 0))
                     Notify("发现需要确认的条目，请打开待匹配列表。");
                 else lastAttention = null;
@@ -267,7 +271,7 @@ internal sealed class WatchController
 
     public static bool Matches(WatchRow row, string? filter) => filter switch
     {
-        "pending" => row.Pending, "match" => row.NeedsMatch && !row.Excluded,
+        "pending" => row.Pending, "review" => row.Review, "match" => row.NeedsMatch && !row.Excluded,
         "failed" => row.Failure is not null && !row.Excluded, "excluded" => row.Excluded,
         "done" => row.Done, _ => true
     };
@@ -284,16 +288,32 @@ internal sealed class WatchController
             paused = v?.Journal.Paused ?? false, next = v?.Journal.NextRun, ratings = v?.Journal.Options.Ratings ?? false,
             total = rows.Length, trakt = v?.Snapshot.Trakt.Count, imdb = v?.Snapshot.Imdb.Count, douban = v?.Snapshot.Douban.Count,
             pending = rows.Count(r => r.Pending), operations = rows.Where(r => r.Pending).Sum(r => r.Tasks.Count),
-            done = rows.Count(r => r.Done), unmatched = rows.Count(r => Matches(r, "match")),
+            done = rows.Count(r => r.Done), review = rows.Count(r => r.Review), unmatched = rows.Count(r => Matches(r, "match")),
             failed = rows.Count(r => Matches(r, "failed")), excluded = rows.Count(r => r.Excluded),
             queued = v?.Journal.Approved.Count ?? 0
         };
     }
 
-    public IEnumerable<object> Items(string? filter) => (View?.Rows ?? []).Where(row => Matches(row, filter)).Select(row => new
+    public static bool InScope(WatchRow row, string? source, string? kind)
+    {
+        var type = row.Media?.Kind switch
+        {
+            Kind.Movie => "movie", Kind.Season => "season", Kind.Episode => "episode", _ => "unknown"
+        };
+        if (kind is not (null or "all") && kind != type) return false;
+        return source switch
+        {
+            "douban" => row.Douban || row.Signals.Any(s => s.StartsWith("D:", StringComparison.Ordinal)),
+            "imdb" => row.Imdb || row.Signals.Any(s => s.StartsWith("I:", StringComparison.Ordinal)),
+            "trakt" => row.Trakt, _ => true
+        };
+    }
+
+    public IEnumerable<object> Items(string? filter, string? source = null, string? kind = null) =>
+        (View?.Rows ?? []).Where(row => Matches(row, filter) && InScope(row, source, kind)).Select(row => new
     {
         row.Key, row.Title, row.Trakt, row.Imdb, row.Douban, row.At, row.TraktRating, row.ImdbRating, row.DoubanRating,
-        row.Pending, row.Excluded, row.Issue, row.Failure, row.Scope,
+        row.Pending, row.Review, row.Excluded, row.Issue, row.Failure, row.Scope,
         actions = row.Excluded ? [] : row.Tasks.Select(job => job.Action).ToArray()
     });
 }

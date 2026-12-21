@@ -107,6 +107,7 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
                     // Never recreate a manual removal or import an old backlog as
                     // a side effect of a new rating/newly discovered mapping.
                     if (j.Removed.Contains(key) || task.Rating.HasValue && j.Removed.Contains("R" + key)) continue;
+                    if (task.ManualReview && !j.Approved.Contains(task.Key)) continue;
                     if (!j.Approved.Contains(task.Key) && !(task.AddWatch ? newWatch : newRating || newWatch)) continue;
                 }
                 else if (!userApproved) continue;
@@ -162,6 +163,34 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
         catalog.Confirmed[m.Key] = mapping.Link;
         j.Log(m.Label, "已确认平台匹配");
     });
+
+    // Refresh only missing episode IDs. The existing account snapshot, original
+    // observation time, auto-sync baseline and all remote watches stay intact.
+    public async Task<WatchView> ResolveEpisodesAsync(Action<string> progress, CancellationToken stop)
+    {
+        if (Storage.Load() is not { } old) throw new WatchFailure("请先扫描三端历史。");
+        var profile = old.Snapshot.Accounts;
+        using var session = connect(stop);
+        session.Bind(profile);
+        var resolver = new WatchResolver(session, old.Snapshot, old.Catalog, WatchIndex.Instance);
+        try
+        {
+            await resolver.EnrichEpisodesAsync(message =>
+            {
+                stop.ThrowIfCancellationRequested();
+                progress(message);
+            });
+            stop.ThrowIfCancellationRequested();
+            if (Storage.Profile != profile) throw new WatchFailure("账号已变更，请重新扫描。");
+            if (resolver.Warning is string warning) throw new WatchFailure(warning);
+            var view = WatchPlanner.Build(old.Snapshot, old.Catalog, old.Journal);
+            ReconcileQueue(view);
+            old.Journal.Log("核对单集", $"需确认 {view.Rows.Count(r => r.Review)} 行，未写入平台");
+            Storage.Save(profile, old.Journal);
+            return view;
+        }
+        finally { Storage.Save(profile, old.Catalog); }
+    }
 
     public async Task<WatchView> RunAsync(bool automatic, HashSet<string>? requested, bool resolve,
         Action<string> progress, CancellationToken stop, Action<WatchView>? preview = null)
@@ -229,7 +258,6 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
                 if (j.CatalogWarning is { } warning)
                 {
                     j.Log("匹配未全部完成", warning, true);
-                    if (automatic) throw new WatchFailure(warning);
                 }
             }
             stop.ThrowIfCancellationRequested();
@@ -249,11 +277,17 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
                 j.Log("全量预览", $"共 {view.Rows.Length} 行，待同步 {view.Rows.Count(r => r.Pending)} 行");
                 return view;
             }
+            var priorSignals = j.PriorSignals;
             var tasks = Select(view, requested, automatic);
+            // History reads must be complete on all sites. A failure confined
+            // to optional metadata should hold only that site's deliveries.
+            // Keep the earlier baseline so unresolved new watches get another
+            // chance, while successful receipts cannot be reimported.
+            if (automatic && resolver.Warning is not null) j.PriorSignals = priorSignals;
             if (requested is not null && requested.Except(tasks.Select(t => t.Key)).Any())
                 j.Log("写入前复查", "跳过记录或匹配已经变化的操作");
             Storage.Save(profile, j);
-            await DeliverAsync(session, view, tasks, progress, stop);
+            await DeliverAsync(session, view, tasks, resolver.InterruptedSites.ToHashSet(), progress, stop);
             return WatchPlanner.Build(data, catalog, j);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -272,11 +306,10 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
     }
 
     private async Task DeliverAsync(IWatchSession session, WatchView view, WatchOperation[] tasks,
-        Action<string> progress, CancellationToken stop)
+        HashSet<RatingSite> blocked, Action<string> progress, CancellationToken stop)
     {
         var j = view.Journal;
         var data = view.Snapshot;
-        var blocked = new HashSet<RatingSite>();
         for (int n = 0; n < tasks.Length; n++)
         {
             var task = tasks[n];
