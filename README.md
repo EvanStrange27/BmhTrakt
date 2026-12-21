@@ -76,7 +76,9 @@ dotnet run -c Release --no-restore --project tests/BmhTrakt.Tests/BmhTrakt.Tests
 ./scripts/Build-Release.ps1
 ```
 
-The packaging script writes a Windows installer, a full update package, the Velopack feed and SHA-256 checksums under `artifacts/releases/<version>/`. The update source is the GitHub repository URL in [Directory.Build.props](Directory.Build.props). For a new official release, update the version there, commit and push the matching `vX.Y.Z` tag, then run `gh workflow run release.yml --ref vX.Y.Z`. The workflow tests the tagged code and publishes the assets together.
+The packaging script writes a Windows installer, a full update package, the Velopack feed and SHA-256 checksums under `artifacts/releases/<version>/`. The update source is the GitHub repository URL in [Directory.Build.props](Directory.Build.props).
+
+Build releases locally. Update the version, commit and push the matching `vX.Y.Z` tag. Check that the local checkout matches the tag and run `./scripts/Build-Release.ps1 -Version X.Y.Z`. Upload all four local files to a draft GitHub release and verify each uploaded SHA-256 digest before publishing it as the latest stable version.
 
 ## Code origins and rights
 

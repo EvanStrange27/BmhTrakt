@@ -80,7 +80,9 @@ dotnet run -c Release --no-restore --project tests/BmhTrakt.Tests/BmhTrakt.Tests
 ./scripts/Build-Release.ps1
 ```
 
-脚本在 `artifacts/releases/<版本>/` 生成安装包、完整更新包、Velopack 更新清单和 SHA-256 校验值。更新源来自 [Directory.Build.props](Directory.Build.props) 的 GitHub 仓库链接。维护者发布新版时，在该文件更新版本号，提交并推送对应的 `vX.Y.Z` 标签，再运行 `gh workflow run release.yml --ref vX.Y.Z`。工作流会测试标签对应的源码，将配套文件一并发布。
+脚本在 `artifacts/releases/<版本>/` 生成安装包、完整更新包、Velopack 更新清单和 SHA-256 校验文件。更新源来自 [Directory.Build.props](Directory.Build.props) 的 GitHub 仓库链接。
+
+新版在本机打包。更新版本号，提交并推送对应的 `vX.Y.Z` 标签。确认本机检出的提交与标签一致后，运行 `./scripts/Build-Release.ps1 -Version X.Y.Z`。将本机生成的四个文件上传到 GitHub Releases 草稿，逐项核对远端 SHA-256 后发布为最新稳定版。
 
 ## 代码来源与权利
 
