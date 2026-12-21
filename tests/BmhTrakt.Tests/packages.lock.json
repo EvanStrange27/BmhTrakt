@@ -245,6 +245,12 @@
           "ModelContextProtocol.Core": "[2.4.1, )",
           "Velopack": "[1.2.161, )"
         }
+      },
+      "bmhtrakt-cli": {
+        "type": "Project",
+        "dependencies": {
+          "ModelContextProtocol.Core": "[2.4.1, )"
+        }
       }
     },
     "net8.0-windows10.0.19041/win-x64": {

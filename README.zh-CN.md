@@ -66,6 +66,19 @@ npm.cmd install --prefix (Join-Path $mcpRoot 'Douban') `
 
 应用通过本地 MCP 搜索条目并回读个人评分。缺少已确认的映射时，可选择搜索结果或粘贴官方作品链接。豆瓣首次匹配需要确认，短评留空时保留已有短评。IMDb 评分若未即时确认，托盘会用同一 MCP 会话后台核对，重启后继续。核对旧版提交记录或重新登录前的记录时，应用会请你确认当前是原 IMDb 账号。
 
+## CLI 与 MCP
+
+安装并启动 1.4.0 或更高版本后，PowerShell 可以直接操作当前用户的托盘进程。
+
+```powershell
+$cli = "$env:LOCALAPPDATA\BmhTrakt\Agent\bmhtrakt-cli.exe"
+& $cli status
+& $cli ratings list --limit 5
+& $cli update check
+```
+
+命令默认输出 JSON。用 `& $cli --help` 查看全部操作，或让 MCP 客户端以 `mcp` 参数启动该程序。可检查连接、同步、查询个人评分、处理待匹配条目、调整定时同步、打开窗口和核对更新。详见[命令表、更新步骤及 MCP 配置](docs/agent.md)。
+
 ## 本机数据
 
 设置、基线、待发记录和评分草稿存放在 `%LOCALAPPDATA%\BmhTrakt\state.sqlite`。Trakt 令牌由 Windows 按当前用户加密，MCP 会话保存在 `%LOCALAPPDATA%\BmhTrakt\Mcp`。IMDb 上游导入工具保存本地 Cookie 文件，豆瓣加密保存登录缓存。安装器另用 `BmhTrakt.Desktop` 目录存放程序。

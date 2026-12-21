@@ -132,6 +132,7 @@ internal sealed partial class TrayApp : Application
             await SyncFromTrayAsync();
         };
         tray.Visible = true;
+        StartAgentServer();
         ResetScanTimer();
         store.RatingsChanged += WakeImdbChecks;
         ratingNotifications = new(store, Dispatcher);
@@ -170,12 +171,12 @@ internal sealed partial class TrayApp : Application
         if (runner.IsBusy || schedule.ReadyPlayback(activity, now) is not int revision) return;
         var result = await ScanAsync(ScanTrigger.PlaybackExit);
         if (result is not null)
-            schedule.FinishPlayback(revision, Environment.TickCount64, result.Success, result.ActionableFailure);
+            schedule.FinishPlayback(revision, Environment.TickCount64, result.Read.Success, result.Read.ActionableFailure);
     }
 
-    private async Task<ReadResult?> ScanAsync(ScanTrigger trigger)
+    private async Task<Preview?> ScanAsync(ScanTrigger trigger)
     {
-        if (stopping) return null;
+        if (stopping || agentExiting) return null;
         var account = store.CurrentAccount;
         try
         {
@@ -207,7 +208,7 @@ internal sealed partial class TrayApp : Application
                     }
                     catch (Exception error) { Trace.TraceWarning("预载观众评分失败：{0}", error.Message); }
                 }, DispatcherPriority.Background);
-            return result.Read;
+            return result;
         }
         catch (OperationCanceledException) when (exit.IsCancellationRequested) { }
         return null;

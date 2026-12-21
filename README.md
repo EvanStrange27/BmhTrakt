@@ -62,6 +62,19 @@ Each completed movie, episode and season gets its own invitation, including epis
 
 BmhTrakt uses the local MCP tools to search and confirm your ratings. If a title has no saved match, choose the correct result or paste its official title URL. Douban needs confirmation on the first match, and a blank comment preserves any existing comment. If an IMDb confirmation is delayed, the tray reads it again using the same MCP session after you close the form or restart the app. To recheck a previous attempt after changing the session, confirm that you signed in to the original account.
 
+## CLI and MCP
+
+Start the installed app once on version 1.4.0 or later. Run the following commands in PowerShell.
+
+```powershell
+$cli = "$env:LOCALAPPDATA\BmhTrakt\Agent\bmhtrakt-cli.exe"
+& $cli status
+& $cli ratings list --limit 5
+& $cli update check
+```
+
+Commands return JSON. Use `& $cli --help` to list operations or configure an MCP client to launch the same executable with the argument `mcp`. The CLI and stdio server share the tray's connection checks, sync, personal rating lookups, matching, schedule, windows and verified updates. See the [command reference and client examples](docs/agent.md).
+
 ## Data on your PC
 
 The per-user SQLite file at `%LOCALAPPDATA%\BmhTrakt\state.sqlite` holds preferences, the baseline, pending changes and rating drafts. Windows protects Trakt tokens for the current user. The MCP tools keep their sessions under `%LOCALAPPDATA%\BmhTrakt\Mcp`. IMDb's upstream importer stores a local cookie file. Douban encrypts its session cache. The installer uses the separate `BmhTrakt.Desktop` application directory. Release downloads contain the application and its dependencies.

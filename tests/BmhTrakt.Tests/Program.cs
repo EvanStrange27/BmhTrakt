@@ -347,6 +347,7 @@ await AudienceCacheChecks.RunAsync(Check);
 ImdbVerificationChecks.Run(Check);
 await McpRatingChecks.RunAsync(Check);
 await ImdbEdgeLoginChecks.RunAsync(Check);
+await AgentChecks.RunAsync(Check);
 await RatingWindowChecks.RunAsync(Check);
 Console.WriteLine($"{checks} BmhTrakt checks passed.");
 

@@ -1,0 +1,79 @@
+# BmhTrakt CLI 与 MCP
+
+Windows x64 安装版从 1.4.0 起自带命令行工具。首次启动托盘应用后，可从任何目录运行以下 PowerShell 命令。在仓库根目录也可以用 `./scripts/bmhtrakt.ps1 status`。
+
+```powershell
+$cli = "$env:LOCALAPPDATA\BmhTrakt\Agent\bmhtrakt-cli.exe"
+& $cli --help
+& $cli status
+& $cli start
+& $cli update check
+```
+
+`--version` 显示 CLI 版本。`status` 读取实际运行的托盘版本、构建提交、PID、同步模式、待处理数量、当前操作、下载进度和是否可以退出。应用未启动时返回 `code=not_running` 和 `data.running=false`。`start` 在已运行时只读取状态。旧版缺少控制接口时，先从托盘「检查更新」完成升级。
+
+CLI 默认以 UTF-8 输出一行 JSON，字段为 `ok`、`code`、`message`、`data`。退出码 0 表示调用成功，1 表示操作失败，2 表示参数错误。MCP 返回相同的 JSON 文本和 `structuredContent`。遇到 `busy`、`timeout` 或连接中断先查询 `status`，必要时读 `sync last`。客户端停止等待时，应用可能仍在执行原操作。
+
+## 命令表
+
+MCP 工具名在命令前加 `bmhtrakt_`，单词之间用下划线。例如 `ratings check --key "Movie:123"` 对应 `bmhtrakt_ratings_check` 和 `{"key":"Movie:123"}`。条目 key 请使用列表实际返回的值。
+
+| CLI | 操作 |
+| --- | --- |
+| `status` · `start` · `quit` | 查询、启动或安全退出。退出会等待原进程结束。 |
+| `services` · `services check` | 读取上次连接和登录状态，或立即检查 Trakt、IMDb、豆瓣。 |
+| `sync --mode preview` · `sync --mode live` | 按应用当前模式执行手动同步。模式不符会拒绝。实际同步可能写入进度、观看历史和排队中的评分。 |
+| `sync last` | 获取上次手动同步的摘要和明细。 |
+| `ratings list` | 读取最近七天的待评分项目及各平台已确认的分数和分制。 |
+| `ratings check --key KEY` | 在实际同步模式下查询尚未确认的个人评分，更新本地记录。`partial` 时查看 `pendingChecks`。不提交评分。 |
+| `matches list` · `matches set --key KEY --trakt ID或链接` | 列出待匹配条目，或验证并保存 Trakt 映射。 |
+| `open --view settings` | 打开窗口。还支持 `about`、`ratings`、`matches` 和 `rating --key KEY`。 |
+| `schedule set --enabled true --minutes 60` | 修改定时同步开关、间隔或两者。分钟数为正整数。 |
+| `update check` | 查询最新稳定版和已下载版本，返回可用更新的版本、大小和 SHA-256。 |
+| `update download` · `update apply` · `update install` | 分步下载、应用已下载的包或一次完成。均需 `--version X.Y.Z`，可附加 `--sha256 HEX`。 |
+
+`ratings list`、`matches list` 和 `sync last` 支持 `--offset 0 --limit 20`。每页允许 1 到 100 条。列表和同步报告可能含观看记录，向外分享前请检查内容。个人评分以各平台已有记录为准，查分失败时请稍后重试。评分确认和提交在应用窗口中完成。
+
+## 更新和重启
+
+检查更新不会下载或重启。以下示例在有新版且已确定要更新时执行，锁定检查时的版本和清单哈希。自行发布新版时，应额外对照本机完整更新包的 SHA-256。
+
+```powershell
+$check = & $cli update check | ConvertFrom-Json
+if ($check.ok -and $check.data.available) {
+    $target = $check.data
+    & $cli update install --version $target.version --sha256 $target.sha256
+    & $cli status
+}
+```
+
+应用只从内置仓库获取稳定版。重启前会核对完整包文件名、长度和 SHA-256。若需分步控制，将 `install` 换为 `download`，准备好后用相同参数执行 `apply`。下载完成后，下次常规启动也可能应用该版本。有可见窗口、同步或登录等操作时会保留已下载的包并返回 `busy`。等待 `canExit=true` 再应用。`updated` 表示 CLI 已连接到另一个 PID 并核对了目标版本。
+
+## MCP 客户端配置
+
+将示例路径换成 `$cli` 的实际绝对路径。保留独立的 `Agent` 目录，应用重启时可继续使用已打开的 MCP 会话，重新连接 MCP 后可使用新版工具定义。托盘进程使用当前 Windows 用户和会话的命名管道。MCP 使用标准输入输出，无需监听 TCP 端口。只向可信客户端开放这些工具。
+
+Codex 使用受信任项目内的 `.codex/config.toml`，在该项目新会话中启用。个人路径配置由 Git 忽略。可从项目根目录运行 `codex mcp get bmhtrakt --json` 核对。
+
+```toml
+[mcp_servers.bmhtrakt]
+command = 'C:\Users\YOURNAME\AppData\Local\BmhTrakt\Agent\bmhtrakt-cli.exe'
+args = ['mcp']
+startup_timeout_sec = 20
+tool_timeout_sec = 510
+```
+
+使用 `mcpServers` 格式的其他客户端可以按需加入以下条目，或直接调用 CLI。
+
+```json
+{
+  "mcpServers": {
+    "bmhtrakt": {
+      "command": "C:\\Users\\YOURNAME\\AppData\\Local\\BmhTrakt\\Agent\\bmhtrakt-cli.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+此服务控制本机 BmhTrakt。应用内部仍通过独立的 IMDb 和豆瓣 MCP 客户端查询评分。登录、授权和凭据由桌面应用管理。

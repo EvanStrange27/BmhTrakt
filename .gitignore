@@ -16,3 +16,4 @@ WebProfiles/
 *.pfx
 *.key
 *.log
+/.codex/config.toml

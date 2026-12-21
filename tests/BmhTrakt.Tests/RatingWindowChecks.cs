@@ -23,6 +23,7 @@ internal static class RatingWindowChecks
                 var app = new TrayApp(store);
                 try
                 {
+                    AgentChecks.CheckCommands(app, store, check);
                     foreach (var kind in new[] { Kind.Movie, Kind.Episode, Kind.Season })
                     {
                         string title = kind == Kind.Movie ? "测试条目" : new string('长', 30);

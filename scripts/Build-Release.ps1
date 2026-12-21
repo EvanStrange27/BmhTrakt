@@ -22,6 +22,7 @@ try {
     $packed = Join-Path $stage 'packages'
     $release = Join-Path $root "artifacts/releases/$Version"
     $project = 'src/BmhTrakt/BmhTrakt.csproj'
+    $cli = 'src/BmhTrakt.Cli/BmhTrakt.Cli.csproj'
     $tests = 'tests/BmhTrakt.Tests/BmhTrakt.Tests.csproj'
 
     Invoke-Dotnet tool restore --configfile NuGet.Config
@@ -30,6 +31,11 @@ try {
     $publicBuild = @('-p:ContinuousIntegrationBuild=true', '-p:DebugSymbols=false', '-p:DebugType=None', '-p:CopyOutputSymbolsToPublishDirectory=false')
     Invoke-Dotnet build $project -c Release -r win-x64 --no-restore '-t:Rebuild' @publicBuild
     Invoke-Dotnet publish $project -c Release -r win-x64 --self-contained false --no-build -o $app @publicBuild
+    $agent = Join-Path $app 'agent'
+    Invoke-Dotnet publish $cli -c Release -r win-x64 --self-contained false --no-restore '-p:PublishSingleFile=true' -o $agent @publicBuild
+    $agentExe = Join-Path $agent 'bmhtrakt-cli.exe'
+    if ((& $agentExe --version) -ne $Version -or $LASTEXITCODE -ne 0) { throw 'Unexpected CLI version.' }
+    if (@(Get-ChildItem -LiteralPath $agent -File).Count -ne 1) { throw 'The agent must be a single executable.' }
     $assemblyBytes = [IO.File]::ReadAllBytes((Join-Path $app 'BmhTrakt.dll'))
     foreach ($encoding in @([Text.Encoding]::ASCII, [Text.Encoding]::Unicode)) {
         $assemblyText = $encoding.GetString($assemblyBytes)

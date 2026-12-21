@@ -10,5 +10,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/BmhTrakt/BmhTrakt.csproj" />
+    <ProjectReference Include="../../src/BmhTrakt.Cli/BmhTrakt.Cli.csproj" />
   </ItemGroup>
 </Project>
