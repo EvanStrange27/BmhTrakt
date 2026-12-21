@@ -46,7 +46,7 @@ internal sealed record SyncJob(Media Media, string Action, double Value, DateTim
 }
 internal sealed record Draft(Media Media, int? Stars = null, string Comment = "", string State = "new",
     bool TraktDone = false, bool ImdbDone = false, bool DoubanDone = false, string? DoubanUrl = null,
-    ImdbCheck? ImdbCheck = null);
+    ImdbCheck? ImdbCheck = null, int? TraktStars = null, int? ImdbStars = null, int? DoubanStars = null);
 
 internal static partial class RecentCaption
 {

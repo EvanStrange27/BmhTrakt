@@ -36,27 +36,31 @@ internal static class ImdbVerificationChecks
                 var attempt = new ImdbCheck(target, "ur0000123", DateTimeOffset.UtcNow, Guid.NewGuid());
                 check(store.UpdateImdbCheck(legacy, target, "test", attempt), "the submission marker is durable before the page clicks");
                 var pending = store.FindDraft(media.Key)!;
-                var retry = TrayApp.AfterImdbCheck(attempt, 9, new("unrated"), DateTimeOffset.UtcNow)!;
+                var retry = TrayApp.AfterImdbCheck(attempt, new("unrated"), DateTimeOffset.UtcNow)!;
                 check(!retry.CanSubmit && retry.Due > attempt.Due && store.UpdateImdbCheck(pending, target, "test", retry),
                     "a fresh empty control leaves a sent rating in read-only verification");
-                check(TrayApp.AfterImdbCheck(retry, 9, new("score", 7), retry.Due) is { CanSubmit: true, WebsiteStars: 7 } &&
-                    TrayApp.AfterImdbCheck(retry, 9, new("score", 9), retry.Due) is null,
-                    "a confirmed difference needs an explicit resubmission and an equal score completes");
+                check(TrayApp.AfterImdbCheck(retry, new("score", 7), retry.Due) is null &&
+                    TrayApp.AfterImdbCheck(retry, new("score", 9), retry.Due) is null &&
+                    !(retry with { Status = "different", WebsiteStars = 7 }).CanSubmit,
+                    "any existing IMDb score completes verification and legacy differences never authorize an overwrite");
                 store.SetAccount("second");
-                check(!store.UpdateImdbCheck(pending, target, "test", null, true), "an IMDb receipt cannot cross a Trakt account switch");
+                check(!store.UpdateImdbCheck(pending, target, "test", null, 9), "an IMDb receipt cannot cross a Trakt account switch");
                 store.SetAccount("test");
             }
             using var resumed = new LocalStore(path);
             var stored = resumed.FindDraft(media.Key)!;
             check(stored.ImdbCheck is { Legacy: false, Tries: 1 } && resumed.Queue().Count == 0, "reopening resumes the exact pending vote without queuing publication");
             var edited = resumed.SaveRatingInput(stored, 8, "", false);
-            check(edited.ImdbCheck is null && !resumed.UpdateImdbCheck(stored, target, "test", null, true), "editing the stars invalidates an in-flight receipt");
+            check(edited.ImdbCheck == stored.ImdbCheck && edited.ImdbCheck is { CanSubmit: false },
+                "editing the remaining score cannot bypass an in-flight verification");
             var next = new ImdbCheck(target, "ur0000123", DateTimeOffset.UtcNow, Guid.NewGuid());
             resumed.UpdateImdbCheck(edited, target, "test", next);
+            check(!resumed.UpdateImdbCheck(stored, target, "test", null, 9), "an older attempt cannot complete a newer one");
             var original = resumed.FindDraft(media.Key)!;
             resumed.UpdateImdbCheck(original, target, "test", next with { Tries = 1 });
-            check(resumed.UpdateImdbCheck(original, target, "test", null, true) && resumed.FindDraft(media.Key) is { ImdbDone: true, ImdbCheck: null },
-                "a matching receipt still wins over a concurrent inconclusive read of the same attempt");
+            check(resumed.UpdateImdbCheck(original, target, "test", null, 7) &&
+                resumed.FindDraft(media.Key) is { ImdbDone: true, ImdbStars: 7, Stars: 8, ImdbCheck: null },
+                "an actual score wins over a concurrent inconclusive read of the same attempt");
         }
         finally { directory.Delete(true); }
     }

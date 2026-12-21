@@ -57,10 +57,40 @@ internal static class RatingWindowChecks
                     var review = Children(pendingWindow).OfType<Button>().Single(b => Equals(b.Content, "核对 IMDb 评分"));
                     check(review.IsEnabled && Children(pendingWindow).OfType<TextBlock>().Any(t => t.Text.Contains("已发送，待 IMDb 确认")),
                         "a reopened uncertain rating offers a read-only check");
-                    store.UpdateImdbCheck(waiting, target, null, null, confirmed: true);
+                    store.UpdateImdbCheck(waiting, target, null, null, confirmedStars: 6);
                     pendingWindow.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
-                    check(!review.IsEnabled && Equals(review.Content, "已提交"), "background confirmation refreshes the open editor");
+                    check(!review.IsEnabled && Equals(review.Content, "已评分") &&
+                        Children(pendingWindow).OfType<TextBlock>().Any(t => t.Text == "已评分 6/10"),
+                        "background confirmation refreshes the open editor with the actual score");
                     pendingWindow.Close();
+
+                    var partial = new Draft(new(Kind.Movie, 31, "已有豆瓣评分"),
+                        DoubanUrl: "https://movie.douban.com/subject/31/");
+                    store.SaveDraft(partial);
+                    store.ConfirmWebRating(partial, RatingSite.Douban, partial.DoubanUrl!, null, 3);
+                    var editor = app.CreateRatingWindow(partial);
+                    var controls = Children(editor).ToArray();
+                    var remaining = controls.OfType<Button>().Single(button => Equals(button.Content, "提交剩余平台"));
+                    check(!remaining.IsEnabled && !controls.OfType<TextBox>().Single().IsEnabled &&
+                        controls.OfType<TextBlock>().Any(t => t.Text == "已评分 3/5") &&
+                        RatingInboxList.Status(store.FindDraft(partial.Media.Key)!).Contains("豆瓣 已评分 3/5"),
+                        "an existing Douban rating is visible without any star selection and the comment cannot be overwritten");
+                    controls.OfType<Button>().Single(b => AutomationProperties.GetName(b) == "10 星")
+                        .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    check(remaining.IsEnabled && controls.OfType<TextBlock>().Any(t => t.Text == "已评分 3/5") &&
+                        controls.OfType<TextBlock>().Any(t => t.Text == "10/10  ·  待提交"),
+                        "picking a new score changes only the missing platform");
+                    editor.Close();
+
+                    store.Set("live", "1");
+                    var noMatch = new Draft(new(Kind.Movie, 32, "需匹配的电影"), ImdbDone: true, ImdbStars: 8);
+                    store.SaveDraft(noMatch);
+                    var unmapped = app.CreateRatingWindow(noMatch);
+                    unmapped.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+                    check(Children(unmapped).OfType<TextBlock>().SelectMany(label => label.Inlines.OfType<Hyperlink>())
+                        .Any(link => link.Inlines.OfType<Run>().Any(r => r.Text == "匹配条目并查询评分")) &&
+                        store.Queue().Count == 0, "unmapped movies offer a read-only match before choosing a score");
+                    unmapped.Close();
                 }
                 finally { app.Shutdown(); Dispatcher.CurrentDispatcher.InvokeShutdown(); }
                 result.TrySetResult();
@@ -158,11 +188,13 @@ internal static class RatingWindowChecks
             check(texts.Contains(movie.Media.Label) && texts.Contains(episode.Media.Label) &&
                 texts.Contains(unrated.Media.Label) && !texts.Contains(season.Media.Label),
                 "the inbox keeps partial and unrated drafts and excludes a completed season");
-            store.ConfirmWebRating(movie, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Media.Imdb)!, null);
+            store.ConfirmWebRating(movie, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Media.Imdb)!, null, 8);
             inbox.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
             texts = Labels(list);
             check(!texts.Contains(movie.Media.Label) && texts.Contains(episode.Media.Label),
                 "the final website receipt removes a movie from an already open inbox");
+            check(Children(inbox).OfType<TextBlock>().Any(label => label.Text.Contains("IMDb 已评分 8/10") &&
+                label.Text.Contains("豆瓣 已评分 5/5")), "the inbox shows both native scores as the completed card leaves");
             store.SaveRatingInput(episode, 8, "", true);
             store.Sent(store.Queue().Single());
             store.SaveDraft(unrated with { State = "skipped" });
@@ -183,20 +215,28 @@ internal static class RatingWindowChecks
         reopened.ImportRatingHistory(new("movies", "episodes", history.ToDictionary(media => media.Key, media => oldest.AddSeconds(media.Id))),
             null, history, new Dictionary<string, int>());
         Draft? opened = null;
-        var large = TrayApp.CreateInboxWindow(reopened, draft => opened = draft);
+        int lookups = 0;
+        CancellationToken lookupToken = default;
+        var large = TrayApp.CreateInboxWindow(reopened, draft => opened = draft, (_, _, stop) =>
+        {
+            lookupToken = stop;
+            lookups++;
+            return Task.FromResult<string?>(null);
+        });
         var grid = (Grid)large.Content;
         grid.Measure(new Size(550, 710));
         grid.Arrange(new Rect(0, 0, 550, 710));
         grid.UpdateLayout();
         var backlog = Children(large).OfType<ListBox>().Single();
         check(backlog.Items.Count == history.Length && backlog.ItemContainerGenerator.ContainerFromIndex(0) is ListBoxItem &&
-            backlog.ItemContainerGenerator.ContainerFromIndex(history.Length - 1) is null,
+            backlog.ItemContainerGenerator.ContainerFromIndex(history.Length - 1) is null && lookups is > 0 and < 100,
             "a full history backlog realizes only nearby cards");
         var first = (ListBoxItem)backlog.ItemContainerGenerator.ContainerFromIndex(0);
         var card = (StackPanel)((Border)first.Content).Child;
         card.Children.OfType<Button>().Single().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         check(opened?.Media.Key == history[^1].Key, "a realized card opens the correct newest rating");
         large.Close();
+        check(lookupToken.IsCancellationRequested, "closing the inbox cancels outstanding personal rating requests");
     }
 
     private static IEnumerable<DependencyObject> Children(DependencyObject parent)

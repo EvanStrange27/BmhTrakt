@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -16,23 +17,58 @@ internal sealed partial class TrayApp
 
     private void ShowInbox()
     {
-        var window = CreateInboxWindow(store, OpenRating);
+        var window = CreateInboxWindow(store, OpenRating, CheckPersonalAsync, exit.Token);
         window.Show();
         window.Activate();
     }
 
-    internal static Window CreateInboxWindow(LocalStore store, Action<Draft> openRating)
+    internal static Window CreateInboxWindow(LocalStore store, Action<Draft> openRating,
+        Func<Draft, RatingSite, CancellationToken, Task<string?>>? check = null, CancellationToken stop = default)
     {
         var ui = new Ui();
         var body = new Grid { Margin = new Thickness(26, 22, 26, 24) };
         body.RowDefinitions.Add(new() { Height = GridLength.Auto });
         body.RowDefinitions.Add(new());
-        body.Children.Add(ui.Label("待评分", 27));
+        var header = new StackPanel();
+        header.Children.Add(ui.Label("待评分", 27));
+        var receipts = new StackPanel();
+        header.Children.Add(new ScrollViewer { Content = receipts, MaxHeight = 110,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        body.Children.Add(header);
+        var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        var token = lifetime.Token;
+        var account = store.CurrentAccount;
+        var checks = new Dictionary<(RatingSite, string), Task<string?>>();
+        // Only one inbox read per site may queue at the shared gate ahead of an open editor.
+        var readers = Enum.GetValues<RatingSite>().ToDictionary(site => site, _ => new SemaphoreSlim(1, 1));
+        async Task<string?> QueryAsync(Draft draft, RatingSite site, string? expectedAccount)
+        {
+            var reader = readers[site];
+            await reader.WaitAsync(token);
+            try
+            {
+                if (store.CurrentAccount != expectedAccount) return "待核对";
+                return await check!(draft, site, token);
+            }
+            finally { reader.Release(); }
+        }
+
+        async Task<string> CheckOnce(Draft draft, RatingSite site)
+        {
+            // One Trakt activity check covers every card of this kind. Web lookups are per title.
+            var key = site == RatingSite.Trakt ? draft.Media.Plural : draft.Media.Key + store.WebRatingTarget(draft, site);
+            if (!checks.TryGetValue((site, key), out var task))
+                checks[(site, key)] = task = QueryAsync(draft, site, account);
+            var result = await task;
+            token.ThrowIfCancellationRequested();
+            var latest = store.FindDraft(draft.Media.Key);
+            return latest?.Published(site) == true ? latest.RecordedLabel(site) : result ?? "未评分";
+        }
         var cards = new RatingInboxList(ui, draft =>
         {
             if (store.ReadPendingRatings(DateTimeOffset.UtcNow).FirstOrDefault(item => item.Media.Key == draft.Media.Key)
                 is { } latest) openRating(latest);
-        });
+        }, check is null ? null : CheckOnce);
         var empty = ui.Label("目前没有待评分条目。", muted: true);
         Grid.SetRow(cards, 1);
         Grid.SetRow(empty, 1);
@@ -45,7 +81,23 @@ internal sealed partial class TrayApp
         void Refresh()
         {
             var pending = store.ReadPendingRatings(DateTimeOffset.UtcNow);
-            if (cards.ItemsSource is IReadOnlyList<Draft> current && pending.SequenceEqual(current)) return;
+            if (account != store.CurrentAccount)
+            {
+                account = store.CurrentAccount;
+                checks.Clear();
+                receipts.Children.Clear();
+            }
+            else if (cards.ItemsSource is IReadOnlyList<Draft> current)
+            {
+                if (pending.SequenceEqual(current)) return;
+                var remaining = pending.Select(d => d.Media.Key).ToHashSet();
+                foreach (var prior in current.Where(d => !remaining.Contains(d.Media.Key)))
+                {
+                    var completed = store.FindDraft(prior.Media.Key);
+                    if (completed?.FullyPublished() == true)
+                        receipts.Children.Insert(0, ui.Label($"{completed.Media.Label} · {RatingInboxList.Status(completed)}", muted: true));
+                }
+            }
             cards.ItemsSource = pending;
             cards.Visibility = pending.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             empty.Visibility = pending.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -69,6 +121,8 @@ internal sealed partial class TrayApp
             closed = true;
             expiry.Stop();
             store.RatingsChanged -= QueueRefresh;
+            lifetime.Cancel();
+            lifetime.Dispose();
         };
         Refresh();
         return window;
@@ -126,6 +180,9 @@ internal sealed partial class TrayApp
         var destinations = new StackPanel();
         var labels = new Dictionary<RatingSite, TextBlock>();
         var messages = new Dictionary<RatingSite, string>();
+        var personal = new Dictionary<RatingSite, string?>();
+        var checking = new HashSet<RatingSite>();
+        var needsMatch = new HashSet<RatingSite>();
         foreach (var target in targets)
         {
             var row = new DockPanel();
@@ -144,7 +201,7 @@ internal sealed partial class TrayApp
         body.Children.Add(summary);
         var window = ui.Window($"爆米花同步 · {heading}", 622, 710, body);
         bool busy = false;
-        bool matchingDouban = false;
+        bool matching = false;
         int? selection = draft.Stars;
         var lifetime = CancellationTokenSource.CreateLinkedTokenSource(exit.Token);
         var windowStop = lifetime.Token;
@@ -201,28 +258,67 @@ internal sealed partial class TrayApp
             }, windowStop, cached);
         }
 
-        async Task MatchDoubanAsync()
+        async Task LoadPersonalAsync(RatingSite site)
         {
-            if (busy || matchingDouban || store.CurrentAccount != account || windowStop.IsCancellationRequested) return;
-            matchingDouban = true;
+            if (!runner.Live || windowStop.IsCancellationRequested || store.CurrentAccount != account ||
+                store.FindDraft(key) is not { } current || current.Published(site) || !checking.Add(site)) return;
+            messages.Remove(site);
+            needsMatch.Remove(site);
+            Refresh();
+            try
+            {
+                if (site == RatingSite.Imdb && media.Kind == Kind.Episode && store.WebRatingTarget(current, site) is null)
+                    await ResolveImdbTargetAsync();
+                if (windowStop.IsCancellationRequested || store.CurrentAccount != account) return;
+                if (site != RatingSite.Trakt && store.WebRatingTarget(current, site) is null)
+                    needsMatch.Add(site);
+                else
+                    personal[site] = await CheckPersonalAsync(current, site, windowStop);
+            }
+            catch (OperationCanceledException) when (windowStop.IsCancellationRequested) { }
+            catch (RatingTargetException) { needsMatch.Add(site); }
+            catch (Exception error)
+            {
+                personal[site] = $"查询失败 · {error.Message}";
+                if (site == RatingSite.Imdb && store.WebRatingTarget(current, site) is null) needsMatch.Add(site);
+            }
+            finally
+            {
+                checking.Remove(site);
+                if (!windowStop.IsCancellationRequested) Refresh();
+            }
+        }
+
+        void RememberTarget(RatingSite site, string target)
+        {
+            if (site == RatingSite.Imdb) store.Set("imdb:" + key, new Uri(target).Segments[^1].Trim('/'));
+            else store.SaveDraft(store.FindDraft(key)! with { DoubanUrl = target });
+            needsMatch.Remove(site);
+            _ = LoadAudienceAsync(site);
+        }
+
+        async Task MatchAsync(RatingSite site)
+        {
+            if (busy || matching || checking.Contains(site) || store.CurrentAccount != account || windowStop.IsCancellationRequested) return;
+            matching = true;
             summary.Text = "";
             Refresh();
             try
             {
-                var gate = McpGate(RatingSite.Douban);
+                var gate = McpGate(site);
                 await gate.WaitAsync(windowStop);
                 try
                 {
-                    await using var process = await McpProcess.OpenAsync(RatingSite.Douban, windowStop);
-                    var ratings = new McpRatings(RatingSite.Douban, process.Client);
+                    await using var process = await McpProcess.OpenAsync(site, windowStop);
+                    var ratings = new McpRatings(site, process.Client);
                     if (windowStop.IsCancellationRequested || store.CurrentAccount != account) return;
-                    var target = RatingMatchWindow.Choose(window, RatingSite.Douban, media, ratings, windowStop);
+                    var target = RatingMatchWindow.Choose(window, site, media, ratings, windowStop);
                     if (target is null || windowStop.IsCancellationRequested || store.CurrentAccount != account ||
-                        store.FindDraft(key) is not { } latest) return;
-                    store.SaveDraft(latest with { DoubanUrl = target });
-                    _ = LoadAudienceAsync(RatingSite.Douban);
+                        store.FindDraft(key) is not { } latest || latest.Published(site)) return;
+                    RememberTarget(site, target);
                 }
                 finally { gate.Release(); }
+                await LoadPersonalAsync(site);
             }
             catch (OperationCanceledException) when (windowStop.IsCancellationRequested) { }
             catch (Exception error)
@@ -231,24 +327,23 @@ internal sealed partial class TrayApp
             }
             finally
             {
-                matchingDouban = false;
+                matching = false;
                 if (!windowStop.IsCancellationRequested) Refresh();
             }
         }
 
-        if (audience is not null)
+        bool started = false;
+        if (media.Kind == Kind.Season && audienceCache.DoubanTarget(media) is null)
+            audience!.ShowDoubanMatch(() => _ = MatchAsync(RatingSite.Douban));
+        window.Loaded += (_, _) =>
         {
-            bool started = false;
-            if (media.Kind == Kind.Season && audienceCache.DoubanTarget(media) is null)
-                audience.ShowDoubanMatch(() => _ = MatchDoubanAsync());
-            window.Loaded += (_, _) =>
-            {
-                if (started || windowStop.IsCancellationRequested) return;
-                started = true;
+            if (started || windowStop.IsCancellationRequested) return;
+            started = true;
+            foreach (var site in targets) _ = LoadPersonalAsync(site);
+            if (audience is not null)
                 foreach (var site in audience.Sites)
                     if (site != RatingSite.Douban || audienceCache.DoubanTarget(media) is not null) _ = LoadAudienceAsync(site);
-            };
-        }
+        };
 
         void Refresh()
         {
@@ -259,6 +354,8 @@ internal sealed partial class TrayApp
                 summary.Text = "Trakt 账号已切换，请重新打开评分。";
                 return;
             }
+            var current = store.FindDraft(key) ?? draft;
+            selection ??= current.Stars;
             for (int i = 0; i < stars.Children.Count; i++)
             {
                 var choice = (Button)stars.Children[i];
@@ -267,25 +364,35 @@ internal sealed partial class TrayApp
                 choice.Foreground = selection == i + 1 ? Brushes.White : selection > i ? ui.Accent : ui.Muted;
             }
             scoreLabel.Text = selection is int score ? $"{score} / 10" : "";
-            var current = (store.FindDraft(key) ?? draft).Edit(selection, comment?.Text ?? "");
             foreach (var site in targets)
             {
-                var scale = site == RatingSite.Douban ? 5 : 10;
-                var platformScore = selection is int value ? $"{site.Stars(value)}/{scale}  ·  " : "";
+                var label = labels[site];
+                if (current.Published(site)) { label.Text = current.RecordedLabel(site); continue; }
+                if (checking.Contains(site)) { label.Text = "正在查询个人评分…"; continue; }
+                var platformScore = selection is int value ? $"{site.Stars(value)}/{site.Stars(10)}  ·  " : "";
                 var pending = site == RatingSite.Imdb ? current.ImdbCheck?.Label : null;
-                labels[site].Text = platformScore + (current.Published(site) ? "已提交" : messages.GetValueOrDefault(site) ?? pending ?? "待提交");
+                var status = selection.HasValue || !personal.ContainsKey(site) ? "待提交" : "未评分";
+                label.Text = platformScore + (messages.GetValueOrDefault(site) ?? pending ??
+                    (needsMatch.Contains(site) ? "" : personal.GetValueOrDefault(site) ?? status));
+                if (needsMatch.Contains(site) && !busy && !matching)
+                {
+                    var match = new Hyperlink(new Run("匹配条目并查询评分"));
+                    match.Click += async (_, _) => await MatchAsync(site);
+                    label.Inlines.Add(match);
+                }
             }
             bool allDone = current.FullyPublished();
-            submit.Content = busy ? "正在提交…" : allDone ? "已提交" : targets.Any(current.Published) ? "提交剩余平台" : "提交评分";
+            submit.Content = busy ? "正在提交…" : allDone ? "已评分" : targets.Any(current.Published) ? "提交剩余平台" : "提交评分";
             if (!busy && current.ImdbCheck is { } check)
             {
-                submit.Content = check.CanSubmit ? check.Status == "different" ? $"将 IMDb 评分改为 {selection} 星" : "重新提交评分" :
+                submit.Content = check.CanSubmit ? "重新提交评分" :
                     targets.Any(site => site != RatingSite.Imdb && !current.Published(site)) ? "核对 IMDb 并提交其余平台" : "核对 IMDb 评分";
             }
-            if (allDone) summary.Text = "评分已提交到所有目标平台。";
-            submit.IsEnabled = !busy && !matchingDouban && selection.HasValue && !allDone;
-            form.IsEnabled = save.IsEnabled = !busy;
-            audience?.EnableDoubanMatch(!busy && !matchingDouban);
+            if (allDone) summary.Text = "所有目标平台均已评分。";
+            submit.IsEnabled = !busy && !matching && checking.Count == 0 && selection.HasValue && !allDone;
+            form.IsEnabled = save.IsEnabled = !busy && !allDone;
+            if (comment is not null) comment.IsEnabled = !current.DoubanDone;
+            audience?.EnableDoubanMatch(!busy && !matching && !current.DoubanDone);
         }
         for (int i = 1; i <= 10; i++)
         {
@@ -299,7 +406,8 @@ internal sealed partial class TrayApp
 
         async Task SubmitAsync()
         {
-            if (busy || matchingDouban || selection is not int score) return;
+            if (busy || matching || checking.Count != 0 || selection is not int score ||
+                store.FindDraft(key)?.FullyPublished() == true) return;
             if (account != store.CurrentAccount) { summary.Text = "Trakt 账号已切换，请重新打开评分。"; return; }
             if (!runner.Live)
             {
@@ -345,13 +453,13 @@ internal sealed partial class TrayApp
                                 attempt = store.FindDraft(key)!;
                                 if (attempt.Published(site)) continue;
                                 var viewer = site == RatingSite.Imdb ? McpProcess.ImdbViewer() : null;
+                                if (site == RatingSite.Imdb && viewer is null)
+                                    throw new InvalidOperationException("请先在设置中登录 IMDb。");
                                 messages[site] = "正在核对条目和评分…";
                                 Refresh();
                                 await using var process = await McpProcess.OpenAsync(site, stop);
                                 var ratings = new McpRatings(site, process.Client);
-                                var known = site == RatingSite.Imdb
-                                    ? RatingSites.ImdbTitle(store.Get("imdb:" + key) ?? media.Imdb)
-                                    : site.Subject(attempt.DoubanUrl);
+                                var known = store.WebRatingTarget(attempt, site);
                                 bool imdbWriteStarted = false;
                                 void Guard()
                                 {
@@ -361,9 +469,8 @@ internal sealed partial class TrayApp
                                 }
                                 async Task PublishTargetAsync(string target)
                                 {
-                                    await ratings.PublishAsync(target, media.Kind, site.Stars(score), draft.Comment, Guard, () =>
+                                    var actual = await ratings.PublishAsync(target, media.Kind, site.Stars(score), draft.Comment, Guard, () =>
                                     {
-                                        if (viewer is null) throw new InvalidOperationException("请先在设置中登录 IMDb。");
                                         var check = new ImdbCheck(target, viewer, DateTimeOffset.UtcNow.AddSeconds(8), Guid.NewGuid());
                                         if (!store.UpdateImdbCheck(attempt, target, account, check))
                                             throw new InvalidOperationException("评分或条目已变更，请重新打开。");
@@ -371,7 +478,7 @@ internal sealed partial class TrayApp
                                         imdbWriteStarted = true;
                                     }, stop);
                                     Guard();
-                                    store.ConfirmWebRating(attempt, site, target, account);
+                                    store.ConfirmWebRating(attempt, site, target, account, actual);
                                 }
 
                                 if (known is not null)
@@ -384,9 +491,7 @@ internal sealed partial class TrayApp
                                     var target = RatingMatchWindow.Choose(window, site, media, ratings, stop)
                                         ?? throw new RatingMatchPendingException();
                                     Guard();
-                                    if (site == RatingSite.Imdb) store.Set("imdb:" + key, new Uri(target).Segments[^1].Trim('/'));
-                                    else store.SaveDraft(store.FindDraft(key)! with { DoubanUrl = target });
-                                    _ = LoadAudienceAsync(site);
+                                    RememberTarget(site, target);
                                     await PublishTargetAsync(target);
                                 }
                                 messages.Remove(site);
@@ -406,7 +511,7 @@ internal sealed partial class TrayApp
                 async Task PublishTraktAsync()
                 {
                     if (!targets.Contains(RatingSite.Trakt) || draft.TraktDone) return;
-                    messages[RatingSite.Trakt] = "正在提交…";
+                    messages[RatingSite.Trakt] = "正在核对个人评分…";
                     Refresh();
                     var delivery = await runner.SendPendingAsync(stop, acquire: true);
                     if (delivery.Health == SyncHealth.AuthorizationRequired) ObserveIncident("trakt", delivery.Health);
@@ -414,7 +519,7 @@ internal sealed partial class TrayApp
                 }
                 await Task.WhenAll(PublishTraktAsync(), PublishMcpAsync());
                 var latest = store.FindDraft(key) ?? draft;
-                summary.Text = latest.FullyPublished() ? "评分已提交到所有目标平台。" :
+                summary.Text = latest.FullyPublished() ? "所有目标平台均已评分。" :
                     latest.ImdbCheck is { CanSubmit: false, HasMcpSession: true } ? "可以关闭窗口，IMDb 评分会在后台继续核对。" : "草稿已保存，可重试尚未完成的平台。";
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -431,11 +536,13 @@ internal sealed class RatingInboxList : ListBox
 {
     private readonly Ui ui;
     private readonly Action<Draft> openRating;
+    private readonly Func<Draft, RatingSite, Task<string>>? check;
 
-    public RatingInboxList(Ui ui, Action<Draft> openRating)
+    public RatingInboxList(Ui ui, Action<Draft> openRating, Func<Draft, RatingSite, Task<string>>? check)
     {
         this.ui = ui;
         this.openRating = openRating;
+        this.check = check;
         Background = Brushes.Transparent;
         BorderThickness = new Thickness(0);
         Padding = new Thickness(0);
@@ -456,11 +563,32 @@ internal sealed class RatingInboxList : ListBox
         if (element is not ListBoxItem container || item is not Draft draft) return;
         var card = new StackPanel();
         card.Children.Add(ui.Label(draft.Media.Label, 17));
-        var status = string.Join(" · ", RatingSites.For(draft.Media.Kind).Select(site => site.Name() + " " +
-            (draft.Published(site) ? "已提交" : site == RatingSite.Imdb ? draft.ImdbCheck?.Label ?? "待提交" : "待提交")));
-        card.Children.Add(ui.Label(draft.Stars is int stars ? $"{stars}/10 · {status}" : "尚未评分", muted: true));
+        var status = ui.Label(Status(draft), muted: true);
+        card.Children.Add(status);
         card.Children.Add(ui.Button("打开评分", (_, _) => openRating(draft)));
         container.Content = ui.Card(card);
+        if (check is not null)
+        {
+            var messages = new Dictionary<RatingSite, string>();
+            async Task LoadAsync(RatingSite site)
+            {
+                messages[site] = "查询中…";
+                status.Text = Status(draft, messages);
+                try { messages[site] = await check(draft, site); }
+                catch (Exception) { messages[site] = "查询失败"; }
+                status.Text = Status(draft, messages);
+            }
+            foreach (var site in RatingSites.For(draft.Media.Kind))
+                if (!draft.Published(site)) _ = LoadAsync(site);
+        }
+    }
+
+    internal static string Status(Draft draft, Dictionary<RatingSite, string>? messages = null)
+    {
+        var input = !draft.FullyPublished() && draft.Stars is int stars ? $"草稿 {stars}/10 · " : "";
+        return input + string.Join(" · ", RatingSites.For(draft.Media.Kind).Select(site => site.Name() + " " +
+            (draft.Published(site) ? draft.RecordedLabel(site) :
+                messages?.GetValueOrDefault(site) ?? (site == RatingSite.Imdb ? draft.ImdbCheck?.Label : null) ?? "待核对")));
     }
 
     protected override void ClearContainerForItemOverride(DependencyObject element, object item)

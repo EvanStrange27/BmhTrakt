@@ -35,24 +35,32 @@ internal static partial class McpRatingChecks
 
         int attempts = 0;
         void BeforeWrite() => attempts++;
+        check(await imdb.ReadPersonalAsync(episode, Kind.Episode, stop) is null &&
+            await douban.ReadPersonalAsync(doubanMovie, Kind.Movie, stop) is null, "both providers support a read-only lookup before selection");
         await imdb.PublishAsync(movie, Kind.Movie, 9, "", () => { }, BeforeWrite, stop);
         await imdb.PublishAsync(episode, Kind.Episode, 10, "", () => { }, BeforeWrite, stop);
         await imdb.PublishAsync(episode, Kind.Episode, 10, "", () => { }, BeforeWrite, stop);
-        check(attempts == 2 && (await imdb.ReadImdbAsync(episode, Kind.Episode, stop)).Stars == 10,
-            "IMDb verifies movie and episode ratings and skips equal scores");
+        var existing = await imdb.PublishAsync(episode, Kind.Episode, 4, "", () => { }, BeforeWrite, stop);
+        check(attempts == 2 && existing == 10 && (await imdb.ReadImdbAsync(episode, Kind.Episode, stop)).Stars == 10,
+            "IMDb verifies movie and episode ratings and skips any existing score");
         bool wrongType = false;
         try { await imdb.PublishAsync(movie, Kind.Episode, 7, "", () => { }, BeforeWrite, stop); }
         catch (RatingTargetException) { wrongType = true; }
         check(wrongType && attempts == 2, "an IMDb movie cannot receive a vote intended for an episode");
 
         await douban.PublishAsync(doubanMovie, Kind.Movie, 5, comment, () => { }, BeforeWrite, stop);
-        await douban.PublishAsync(doubanMovie, Kind.Movie, 4, "", () => { }, BeforeWrite, stop);
+        var original = await douban.PublishAsync(doubanMovie, Kind.Movie, 4, "另一条短评", () => { }, BeforeWrite, stop);
         await douban.PublishAsync(doubanSeason, Kind.Season, 3, "", () => { }, BeforeWrite, stop);
         var record = await process.Client.CallToolAsync("douban_record_get",
             new Dictionary<string, object?> { ["kind"] = "movie", ["id"] = "101" }, cancellationToken: stop);
         check(record.StructuredContent?.GetProperty("comment").GetString() == comment &&
-            record.StructuredContent?.GetProperty("rating").GetInt32() == 4 && attempts == 2,
-            "Douban supports season records and preserves the short review on a star-only edit");
+            record.StructuredContent?.GetProperty("rating").GetInt32() == 5 && original == 5 && attempts == 2 &&
+            await douban.ReadPersonalAsync(doubanSeason, Kind.Season, stop) == 3,
+            "Douban supports season records and never replaces a prior rating or comment");
+        bool failedRead = false;
+        try { await douban.PublishAsync("https://movie.douban.com/subject/103/", Kind.Movie, 3, "", () => { }, BeforeWrite, stop); }
+        catch (InvalidOperationException) { failedRead = true; }
+        check(failedRead, "an incomplete Douban record cannot be treated as unrated");
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         void SimulateTimeout()
@@ -61,10 +69,11 @@ internal static partial class McpRatingChecks
             timeout.CancelAfter(TimeSpan.FromSeconds(1));
         }
         bool cancelled = false;
-        try { await imdb.PublishAsync(movie, Kind.Movie, 8, "", () => { }, SimulateTimeout, timeout.Token); }
+        const string uncertain = "https://www.imdb.com/title/tt7654321/";
+        try { await imdb.PublishAsync(uncertain, Kind.Movie, 8, "", () => { }, SimulateTimeout, timeout.Token); }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested) { cancelled = true; }
-        await imdb.PublishAsync(movie, Kind.Movie, 8, "", () => { }, BeforeWrite, stop);
-        check(cancelled && attempts == 3, "an uncertain submission is read back before any retry");
+        var previous = await imdb.PublishAsync(uncertain, Kind.Movie, 6, "", () => { }, BeforeWrite, stop);
+        check(cancelled && attempts == 3 && previous == 8, "an uncertain submission is read back before any retry");
     }
 
     public static async Task LiveSmokeAsync()

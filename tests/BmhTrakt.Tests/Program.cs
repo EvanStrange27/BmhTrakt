@@ -310,22 +310,29 @@ try
     resumed.SaveDraft(filmDraft);
     filmDraft = resumed.SaveRatingInput(filmDraft, 9, "短评", true);
     Check(resumed.Queue().Count == 0, "movie does not enqueue an unrelated Trakt rating");
-    resumed.ConfirmWebRating(filmDraft, RatingSite.Douban, subject, "one");
+    resumed.ConfirmWebRating(filmDraft, RatingSite.Douban, subject, "one", 4);
     Check(resumed.FindDraft(movie.Key) is { ImdbDone: false, DoubanDone: true }, "partial success retains the pending destination");
-    resumed.ConfirmWebRating(filmDraft, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Imdb)!, "one");
+    var imdbTarget = RatingSites.ImdbTitle(movie.Imdb)!;
+    resumed.ConfirmWebRating(filmDraft, RatingSite.Imdb, imdbTarget, "two", 6);
+    resumed.ConfirmWebRating(filmDraft, RatingSite.Imdb, RatingSites.ImdbTitle("tt7654321")!, "one", 6);
+    Check(!resumed.FindDraft(movie.Key)!.ImdbDone, "a late receipt from another account or title is ignored");
+    resumed.ConfirmWebRating(filmDraft, RatingSite.Imdb, imdbTarget, "one", 7);
     var edited = resumed.SaveRatingInput(filmDraft, 10, "短评", false);
-    Check(edited is { ImdbDone: false, DoubanDone: true }, "changing 9 to 10 preserves an already confirmed five-star Douban rating");
-    resumed.ConfirmWebRating(filmDraft, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Imdb)!, "one");
-    Check(!resumed.FindDraft(movie.Key)!.ImdbDone, "a stale acknowledgement cannot publish a newly edited score");
-    resumed.ConfirmWebRating(edited, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Imdb)!, "two");
-    Check(!resumed.FindDraft(movie.Key)!.ImdbDone, "a late receipt from another account is ignored");
-    resumed.ConfirmWebRating(edited, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Imdb)!, "one");
-    edited = resumed.SaveRatingInput(edited, 10, "补充短评", true);
-    Check(edited is { DoubanDone: false, ImdbDone: true }, "a comment edit reopens only Douban");
-    resumed.SaveRatingInput(episodeDraft, 8, "text never sent", true);
-    resumed.SaveRatingInput(episodeDraft, 8, "", true);
-    Check(resumed.Queue().Count == 1 && resumed.FindDraft(episodeDraft.Media.Key)!.Comment == "", "one pending Trakt score with no episode comment");
-    resumed.SaveRatingInput(episodeDraft, 6, "", false);
+    Check(edited is { ImdbDone: true, ImdbStars: 7, DoubanDone: true, DoubanStars: 4 },
+        "the recorded scores are independent of the shared picker");
+    resumed.ConfirmWebRating(filmDraft, RatingSite.Imdb, imdbTarget, "one", 9);
+    edited = resumed.SaveRatingInput(edited, 6, "补充短评", true);
+    Check(edited.FullyPublished() && edited.ImdbStars == 7 && edited.DoubanStars == 4,
+        "a delayed response, a new score and an edited comment never reopen rated sites");
+    var changed = resumed.SaveRatingInput(episodeDraft, 8, "text never sent", true);
+    Check(changed.TraktDone && changed.TraktStars == 9 && resumed.Queue().Count == 0,
+        "a confirmed Trakt rating survives edits without a new write");
+    var unrated = new Draft(episodeDraft.Media with { Id = 999 });
+    resumed.SaveDraft(unrated);
+    resumed.SaveRatingInput(unrated, 8, "text never sent", true);
+    resumed.SaveRatingInput(unrated, 8, "", true);
+    Check(resumed.Queue().Count == 1 && resumed.FindDraft(unrated.Media.Key)!.Comment == "", "one pending Trakt score with no episode comment");
+    resumed.SaveRatingInput(unrated, 6, "", false);
     Check(resumed.Queue().Count == 0, "saving a changed draft withdraws an obsolete queued rating");
 }
 finally
@@ -403,6 +410,7 @@ internal sealed class MockTrakt : HttpMessageHandler
             var item when item.StartsWith("/sync/history/", StringComparison.Ordinal) => "[]",
             "/sync/history" => "{\"added\":{\"episodes\":1}}",
             "/sync/ratings" => "{\"added\":{\"episodes\":1,\"seasons\":1}}",
+            "/sync/ratings/episodes" or "/sync/ratings/seasons" => "[]",
             "/scrobble/pause" => "{\"action\":\"pause\"}",
             "/sync/playback/movies" => """[{"type":"movie","movie":{"title":"Film","ids":{"trakt":11,"tmdb":55}},"progress":42}]""",
             "/sync/playback/episodes" => """[{"type":"episode","show":{"title":"Show","ids":{"trakt":100,"tmdb":124834}},"episode":{"season":1,"number":4,"ids":{"trakt":4,"tmdb":999}},"progress":55}]""",

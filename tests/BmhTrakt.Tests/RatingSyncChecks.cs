@@ -50,6 +50,7 @@ internal static class RatingSyncChecks
                 var matching = new Draft(Episode(53), Stars: 8, State: "pending", ImdbDone: true);
                 store.SaveDraft(matching);
                 store.SaveRatingInput(matching, 8, "", true);
+                store.SaveRatingInput(store.FindDraft("Episode:52")!, 8, "", true);
                 source.FailManualPreparation = true;
                 api.FailRatings = false;
                 var cloud = await runner.RunAsync(ScanTrigger.Manual, default);
@@ -58,7 +59,7 @@ internal static class RatingSyncChecks
                     store.FindDraft("Season:61") is { Stars: 7, State: "pending", TraktDone: true, DoubanDone: false },
                     "Trakt backfills a rated film, episode and season even when the local player cannot be read");
                 check(store.FindDraft("Movie:42") is { State: "skipped", Stars: null } &&
-                    store.FindDraft("Episode:52") is { Stars: 8, TraktDone: false, ImdbDone: true } &&
+                    store.FindDraft("Episode:52") is { Stars: 8, TraktDone: true, TraktStars: 7, ImdbDone: true } &&
                     store.FindDraft("Episode:53")?.FullyPublished() == true && store.Queue().Count == 0 &&
                     api.Writes == 0 && store.ReadDrafts().All(draft => draft.State != "new"),
                     "existing drafts and explicit skips are preserved, and a confirmed score cancels a redundant upload");
@@ -116,6 +117,36 @@ internal static class RatingSyncChecks
                 restored.ReadPendingRatings(DateTimeOffset.UtcNow).Any(draft =>
                     draft.Media.Key == newlyCompleted.Key && draft.State == "new"),
                 "a new local finish enters the list only after its confirmed Trakt watch is read back in the same scan");
+
+            var queued = new Draft(new(Kind.Season, 81, "Season", Season: 1), State: "pending");
+            restored.SaveDraft(queued);
+            restored.SaveRatingInput(queued, 9, "", true);
+            var writes = api.Writes;
+            api.FailRatings = true;
+            await reopened.SendPendingAsync(default, acquire: true);
+            check(api.Writes == writes && restored.Queue() is [{ Action: "rating" }] &&
+                restored.FindDraft(queued.Media.Key) is { TraktDone: false },
+                "a failed Trakt preflight retains the job and never posts blindly");
+            api.FailRatings = false;
+            api.LateRating = true;
+            await reopened.SendPendingAsync(default, acquire: true);
+            check(api.Writes == writes && restored.Queue().Count == 0 &&
+                restored.FindDraft(queued.Media.Key) is { TraktStars: 5, TraktDone: true, Stars: 9 },
+                "an external season rating on a later page cancels a retry despite an unchanged cached revision");
+
+            var unscored = new Draft(Episode(52), State: "pending");
+            restored.SaveDraft(unscored);
+            await reopened.CheckPersonalRatingsAsync(Kind.Episode, default);
+            check(api.Writes == writes && restored.FindDraft(unscored.Media.Key) is { Stars: 7, TraktStars: 7, TraktDone: true },
+                "opening an unrated draft reconciles personal scores even when the activity revision has not changed");
+            var inFlight = new Draft(Episode(99), State: "pending");
+            restored.SaveDraft(inFlight);
+            restored.SaveRatingInput(inFlight, 9, "", true);
+            api.OnRatingsRead = () => restored.SaveRatingInput(inFlight, 6, "", false);
+            await reopened.SendPendingAsync(default, acquire: true);
+            check(api.Writes == writes && restored.Queue().Count == 0 &&
+                restored.FindDraft(inFlight.Media.Key) is { TraktDone: false, Stars: 6 },
+                "a draft edit while reading Trakt prevents the obsolete write");
         }
         finally { Directory.Delete(directory, true); }
     }
@@ -143,6 +174,8 @@ internal static class RatingSyncChecks
         private readonly List<string> requests = [];
         public DateTimeOffset Now { get; } = DateTimeOffset.UtcNow;
         public bool FailRatings;
+        public bool LateRating;
+        public Action? OnRatingsRead;
         public bool NewHistory;
         public int Writes { get; private set; }
         public int DatedRequests { get; private set; }
@@ -158,6 +191,7 @@ internal static class RatingSyncChecks
             requests.Add(path);
             if (request.Method != HttpMethod.Get) Writes++;
             if (FailRatings && path == "/sync/ratings/seasons") return new(HttpStatusCode.TooManyRequests);
+            if (path == "/sync/ratings/episodes") OnRatingsRead?.Invoke();
             if (path == "/sync/history" && request.Method == HttpMethod.Post)
             {
                 BeforeWatchPost?.Invoke();
@@ -192,6 +226,7 @@ internal static class RatingSyncChecks
                     : new[] { EpisodeHistory(51), EpisodeHistory(52), EpisodeHistory(53), EpisodeHistory(55, 8) },
                 "/sync/ratings/movies" => new[] { new { rating = 6, movie = new { ids = new { trakt = 41 } } } },
                 "/sync/ratings/episodes" => new[] { EpisodeRating(51, 9), EpisodeRating(52, 7), EpisodeRating(53, 8) },
+                "/sync/ratings/seasons" when secondPage => new[] { new { rating = 5, season = new { ids = new { trakt = 81 } } } },
                 "/sync/ratings/seasons" => new[] { new { rating = 7, season = new { ids = new { trakt = 61 } } } },
                 "/sync/playback/movies" => new[] { new { type = "movie", movie = new { title = "程序写入续播", ids = new { trakt = 34 } }, progress = 95 } },
                 "/sync/playback/episodes" => Array.Empty<object>(),
@@ -205,7 +240,8 @@ internal static class RatingSyncChecks
                 _ => throw new InvalidOperationException(path)
             };
             var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(body)) };
-            if (path == "/sync/history/movies") response.Headers.Add("X-Pagination-Page-Count", "2");
+            if (path == "/sync/history/movies" || LateRating && path == "/sync/ratings/seasons")
+                response.Headers.Add("X-Pagination-Page-Count", "2");
             return response;
         }
 

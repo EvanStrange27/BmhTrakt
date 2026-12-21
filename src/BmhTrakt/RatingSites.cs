@@ -10,7 +10,7 @@ internal enum RatingSite { Trakt, Imdb, Douban }
 internal sealed record ImdbCheck(string Target, string? Viewer, DateTimeOffset Due, Guid Attempt,
     bool Legacy = false, int Tries = 0, string Status = "waiting", int? WebsiteStars = null)
 {
-    public bool CanSubmit => Status is "different" or "unrated" or "rejected";
+    public bool CanSubmit => Status is "unrated" or "rejected";
     public bool HasMcpSession => Viewer?.StartsWith("mcp:", StringComparison.Ordinal) == true;
     public string Label => Status switch
     {
@@ -49,17 +49,32 @@ internal static class RatingSites
 
     public static bool FullyPublished(this Draft draft) => For(draft.Media.Kind).All(draft.Published);
 
+    // Older drafts stored only the shared input and confirmation flags.
+    public static int? RecordedStars(this Draft draft, RatingSite site)
+    {
+        if (!draft.Published(site)) return null;
+        return site switch
+        {
+            RatingSite.Trakt => draft.TraktStars ?? draft.Stars,
+            RatingSite.Imdb => draft.ImdbStars ?? draft.Stars,
+            _ => draft.DoubanStars ?? (draft.Stars is int stars ? site.Stars(stars) : null)
+        };
+    }
+
+    public static string RecordedLabel(this Draft draft, RatingSite site) =>
+        draft.RecordedStars(site) is int stars ? $"已评分 {stars}/{site.Stars(10)}" : "已评分";
+
     public static Draft Edit(this Draft draft, int? score, string comment)
     {
         if (score is < 1 or > 10) throw new ArgumentOutOfRangeException(nameof(score));
         comment = draft.Media.Kind == Kind.Episode ? "" : comment.Trim();
-        bool sameStars = draft.Stars == score;
-        bool sameDoubanStars = score.HasValue && draft.Stars is >= 1 and <= 10 &&
-            SyncRules.DoubanStars(draft.Stars.Value) == SyncRules.DoubanStars(score.Value);
-        return draft with { Stars = score, Comment = comment, State = "pending",
-            TraktDone = draft.TraktDone && sameStars, ImdbDone = draft.ImdbDone && sameStars,
-            ImdbCheck = sameStars ? draft.ImdbCheck : null,
-            DoubanDone = draft.DoubanDone && sameDoubanStars && draft.Comment.Trim() == comment };
+        return draft with
+        {
+            Stars = score, Comment = comment, State = "pending",
+            TraktStars = draft.RecordedStars(RatingSite.Trakt),
+            ImdbStars = draft.RecordedStars(RatingSite.Imdb),
+            DoubanStars = draft.RecordedStars(RatingSite.Douban)
+        };
     }
 
     public static string? ImdbTitle(string? id) => id is not null && Regex.IsMatch(id, @"^tt[0-9]{5,12}\z")

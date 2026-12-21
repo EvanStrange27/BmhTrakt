@@ -223,16 +223,25 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
         }
     }
 
+    public Task CheckPersonalRatingsAsync(Kind kind, CancellationToken stop) => AccountOperationAsync(async () =>
+    {
+        if (Live)
+            await RefreshPersonalRatingsAsync(await trakt.LastActivitiesAsync(stop), stop, kind);
+        return true;
+    }, stop);
+
     private async Task<Dictionary<string, int>> RefreshPersonalRatingsAsync(JsonElement activities,
-        CancellationToken stop)
+        CancellationToken stop, Kind? requested = null)
     {
         var cached = store.GetJson<Dictionary<Kind, PersonalRatings>>("cloud_personal_ratings") ?? new();
-        var refreshed = new Dictionary<Kind, PersonalRatings>();
+        var refreshed = new Dictionary<Kind, PersonalRatings>(cached);
         foreach (var (kind, type) in new[] { (Kind.Movie, "movies"), (Kind.Episode, "episodes"), (Kind.Season, "seasons") })
-            refreshed[kind] = await trakt.PersonalRatingsAsync(activities, kind, type, cached.GetValueOrDefault(kind), stop);
-        var scores = refreshed.Values.SelectMany(ratings => ratings.Scores).ToDictionary(entry => entry.Key, entry => entry.Value);
+            if (requested is null || requested == kind)
+                refreshed[kind] = await trakt.PersonalRatingsAsync(activities, kind, type, cached.GetValueOrDefault(kind), stop);
+        var scores = refreshed.Where(pair => requested is null || pair.Key == requested)
+            .SelectMany(pair => pair.Value.Scores).ToDictionary(entry => entry.Key, entry => entry.Value);
         stop.ThrowIfCancellationRequested();
-        if (Live && refreshed.Any(pair => pair.Value != cached.GetValueOrDefault(pair.Key)))
+        if (Live && (requested.HasValue || refreshed.Any(pair => pair.Value != cached.GetValueOrDefault(pair.Key))))
             store.ApplyPersonalRatings(refreshed, scores);
         return scores;
     }
@@ -405,8 +414,8 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
                             continue;
                         }
                     }
-                    await trakt.DeliverAsync(job, stop);
-                    store.Sent(job);
+                    var recordedStars = await trakt.DeliverAsync(job, stop, () => Live && store.IsQueuedRating(job));
+                    store.Sent(job, recordedStars);
                     if (job.Action == "watch") watchDelivered?.Invoke();
                     if (job.Action is "pause" or "watch") uploaded++;
                     Record(job, job.Action == "pause" ? $"已上传 Trakt {job.Value:0.##}%" : "Trakt 已确认");

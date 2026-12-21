@@ -73,26 +73,24 @@ internal sealed partial class TrayApp
         catch (Exception) when (!stop.IsCancellationRequested) { result = new("wait"); }
         finally { imdbMcpGate.Release(); }
         if (stop.IsCancellationRequested || !runner.Live) return;
-        var next = AfterImdbCheck(check, draft.Stars!.Value, result, DateTimeOffset.UtcNow);
+        var next = AfterImdbCheck(check, result, DateTimeOffset.UtcNow);
         if (next is not null && verifiedViewer is not null) next = next with { Viewer = verifiedViewer };
-        store.UpdateImdbCheck(draft, check.Target, account, next, confirmed: next is null);
+        store.UpdateImdbCheck(draft, check.Target, account, next, confirmedStars: next is null ? result.Stars : null);
     }
 
-    internal static ImdbCheck? AfterImdbCheck(ImdbCheck check, int expected, ImdbRead result, DateTimeOffset now)
+    internal static ImdbCheck? AfterImdbCheck(ImdbCheck check, ImdbRead result, DateTimeOffset now)
     {
-        int? actual = result.State == "score" && result.Stars is >= 1 and <= 10 ? result.Stars : null;
-        if (actual == expected) return null;
+        if (result.State == "score" && result.Stars is >= 1 and <= 10) return null;
         string status = result.State switch
         {
             "login" or "challenge" or "viewer" => result.State,
-            "score" when actual.HasValue => "different",
             "unrated" => "unrated",
             _ => "waiting"
         };
         // A just-sent vote may take a moment to appear on a fresh page.
-        if (!check.Legacy && check.Tries == 0 && status is "unrated" or "different") status = "waiting";
+        if (!check.Legacy && check.Tries == 0 && status == "unrated") status = "waiting";
         int seconds = check.Tries switch { 0 => 15, 1 => 60, 2 => 300, _ => 1800 };
-        return check with { Tries = Math.Min(10, check.Tries + 1), Status = status, WebsiteStars = actual,
+        return check with { Tries = Math.Min(10, check.Tries + 1), Status = status, WebsiteStars = null,
             Due = now.AddSeconds(seconds) };
     }
 }

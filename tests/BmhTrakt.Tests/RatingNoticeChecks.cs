@@ -68,7 +68,7 @@ internal static class RatingNoticeChecks
             await ExpectAsync(notices);
             using var cleanup = new RatingNotifications(store, Dispatcher.CurrentDispatcher);
             await ExpectAsync([notices[0], notices[1], notices[3]]);
-            if (!store.UpdateImdbCheck(episode, episode.ImdbCheck!.Target, null, null, confirmed: true))
+            if (!store.UpdateImdbCheck(episode, episode.ImdbCheck!.Target, null, null, confirmedStars: 8))
                 throw new InvalidOperationException("The simulated final IMDb confirmation was rejected.");
             await ExpectAsync([notices[1], notices[3]]);
             Console.WriteLine("Windows Notification Center verified: startup cleanup, partial retention, final removal, and unrelated notifications retained.");

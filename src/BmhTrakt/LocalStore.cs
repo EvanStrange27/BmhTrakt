@@ -257,13 +257,12 @@ internal sealed class LocalStore : IDisposable
             foreach (var draft in drafts)
             {
                 if (draft.State == "skipped" || draft.FullyPublished() ||
-                    !scores.TryGetValue(draft.Media.Key, out int score) || draft.Stars is int stars && stars != score) continue;
-                var updated = draft with { Stars = score, TraktDone = draft.Media.Kind != Kind.Movie };
+                    !scores.TryGetValue(draft.Media.Key, out int score)) continue;
+                var updated = WithTraktScore(draft, score);
                 if (updated == draft) continue;
                 WriteDraft(updated, tx);
                 if (updated.TraktDone)
-                    Write("DELETE FROM outbox WHERE key=$key AND json_extract(payload,'$.Value')=$score",
-                        tx, ("$key", "rating:" + draft.Media.Key), ("$score", score));
+                    Write("DELETE FROM outbox WHERE key=$key", tx, ("$key", "rating:" + draft.Media.Key));
                 changed = true;
             }
             SetSetting("cloud_personal_ratings", JsonSerializer.Serialize(ratings), tx);
@@ -272,9 +271,13 @@ internal sealed class LocalStore : IDisposable
         if (changed) RatingsChanged?.Invoke();
     }
 
+    private static Draft WithTraktScore(Draft draft, int score) => draft.Media.Kind == Kind.Movie
+        ? draft with { Stars = draft.Stars ?? score }
+        : draft with { Stars = draft.Stars ?? score, TraktDone = true, TraktStars = score };
+
     private static Draft RatingDraft(Media media, string state, IReadOnlyDictionary<string, int>? scores) =>
         scores is not null && scores.TryGetValue(media.Key, out int score)
-            ? new(media, Stars: score, State: state, TraktDone: media.Kind != Kind.Movie)
+            ? WithTraktScore(new(media, State: state), score)
             : new(media, State: state);
 
     public void ApplyWatchedEpisodes(WatchedEpisodes watched, bool historyChanged, Dictionary<string, ResumeWrite> writes)
@@ -341,7 +344,14 @@ internal sealed class LocalStore : IDisposable
 
     public void SaveDraft(Draft draft)
     {
-        lock (gate) WriteDraft(draft);
+        lock (gate)
+        {
+            using var tx = db.BeginTransaction();
+            WriteDraft(draft, tx);
+            if (draft.State == "skipped")
+                Write("DELETE FROM outbox WHERE key=$key", tx, ("$key", "rating:" + draft.Media.Key));
+            tx.Commit();
+        }
         RatingsChanged?.Invoke();
     }
 
@@ -379,17 +389,25 @@ internal sealed class LocalStore : IDisposable
         }
     }
 
-    // Accept only the same attempt, account, title and score. A late check may overlap an edit or a new submission.
-    public bool UpdateImdbCheck(Draft expected, string target, string? account, ImdbCheck? next, bool confirmed = false)
+    public string? WebRatingTarget(Draft draft, RatingSite site) => site switch
+    {
+        RatingSite.Imdb => RatingSites.ImdbTitle(Get("imdb:" + draft.Media.Key) ?? draft.Media.Imdb ??
+            (draft.Media.Kind == Kind.Episode ? GetAudienceImdbId(draft.Media.Key) : null)),
+        RatingSite.Douban => site.Subject(draft.DoubanUrl),
+        _ => null
+    };
+
+    // An actual vote belongs to the account and title, independently of the editable score.
+    public bool UpdateImdbCheck(Draft expected, string target, string? account, ImdbCheck? next, int? confirmedStars = null)
     {
         lock (gate)
         {
             if (CurrentAccount != account || FindDraft(expected.Media.Key) is not { } current || current.ImdbDone ||
-                current.State == "skipped" || current.Stars is null || current.Stars != expected.Stars ||
-                (confirmed ? current.ImdbCheck?.Attempt != expected.ImdbCheck?.Attempt : current.ImdbCheck != expected.ImdbCheck) ||
-                RatingSites.ImdbTitle(Get("imdb:" + current.Media.Key) ?? current.Media.Imdb) != target)
+                current.State == "skipped" || WebRatingTarget(current, RatingSite.Imdb) != target ||
+                (confirmedStars.HasValue ? current.ImdbCheck?.Attempt != expected.ImdbCheck?.Attempt :
+                    current.Stars is null || current.Stars != expected.Stars || current.ImdbCheck != expected.ImdbCheck))
                 return false;
-            WriteDraft(current with { ImdbDone = confirmed, ImdbCheck = next });
+            WriteDraft(current with { ImdbDone = confirmedStars.HasValue, ImdbStars = confirmedStars, ImdbCheck = next });
         }
         RatingsChanged?.Invoke();
         return true;
@@ -405,7 +423,7 @@ internal sealed class LocalStore : IDisposable
             using var tx = db.BeginTransaction();
             WriteDraft(draft, tx);
             string jobKey = "rating:" + draft.Media.Key;
-            if (current.Stars != stars)
+            if (current.Stars != stars || draft.TraktDone)
                 Write("DELETE FROM outbox WHERE key=$key", tx, ("$key", jobKey));
             if (submit && stars is int score && draft.Media.Kind != Kind.Movie && !draft.TraktDone &&
                 Scalar("SELECT key FROM outbox WHERE key=$key", jobKey, tx) is null)
@@ -416,22 +434,19 @@ internal sealed class LocalStore : IDisposable
         return draft;
     }
 
-    public void ConfirmWebRating(Draft submitted, RatingSite site, string target, string? account)
+    public void ConfirmWebRating(Draft submitted, RatingSite site, string target, string? account, int stars)
     {
         if (site == RatingSite.Imdb)
         {
-            UpdateImdbCheck(submitted, target, account, null, confirmed: true);
+            UpdateImdbCheck(submitted, target, account, null, confirmedStars: stars);
             return;
         }
         lock (gate)
         {
             if (CurrentAccount != account || FindDraft(submitted.Media.Key) is not { } latest ||
-                latest.State == "skipped" || latest.Stars is not int stars || submitted.Stars is not int original ||
-                site.Stars(stars) != site.Stars(original)) return;
-            if (site == RatingSite.Douban && latest.Comment == submitted.Comment &&
-                site.Subject(latest.DoubanUrl) == target)
-                WriteDraft(latest with { DoubanDone = true });
-            else return;
+                latest.State == "skipped" || site != RatingSite.Douban || latest.DoubanDone ||
+                WebRatingTarget(latest, site) != target) return;
+            WriteDraft(latest with { DoubanDone = true, DoubanStars = stars });
         }
         RatingsChanged?.Invoke();
     }
@@ -446,7 +461,15 @@ internal sealed class LocalStore : IDisposable
 
     public IReadOnlyList<SyncJob> Queue() { lock (gate) return Read<SyncJob>("SELECT payload FROM outbox ORDER BY rowid"); }
 
-    public void Sent(SyncJob job)
+    public bool IsQueuedRating(SyncJob job)
+    {
+        lock (gate)
+            return FindDraft(job.Media.Key) is { TraktDone: false, State: not "skipped" } draft &&
+                draft.Stars == job.Value && Scalar("SELECT payload FROM outbox WHERE key=$key", job.Key) is string json &&
+                JsonSerializer.Deserialize<SyncJob>(json) == job;
+    }
+
+    public void Sent(SyncJob job, int? recordedStars = null)
     {
         bool ratingConfirmed = false;
         lock (gate)
@@ -456,9 +479,9 @@ internal sealed class LocalStore : IDisposable
                 ("$key", job.Key), ("$p", JsonSerializer.Serialize(job)));
             if (count > 0 && job.Action == "rating" &&
                 Scalar("SELECT payload FROM drafts WHERE key=$key", job.Media.Key, tx) is string json &&
-                JsonSerializer.Deserialize<Draft>(json) is { } draft && draft.Stars == job.Value)
+                JsonSerializer.Deserialize<Draft>(json) is { TraktDone: false, State: not "skipped" } draft && draft.Stars == job.Value)
             {
-                WriteDraft(draft with { TraktDone = true }, tx);
+                WriteDraft(draft with { TraktDone = true, TraktStars = recordedStars ?? (int)job.Value }, tx);
                 ratingConfirmed = true;
             }
             tx.Commit();

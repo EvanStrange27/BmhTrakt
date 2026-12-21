@@ -51,6 +51,11 @@ internal sealed partial class TraktClient
     {
         var revision = ActivityRevision(activities, type, "rated_at");
         if (cached?.Revision == revision) return cached;
+        return new(revision, await ReadPersonalScoresAsync(kind, type, stop));
+    }
+
+    private async Task<Dictionary<string, int>> ReadPersonalScoresAsync(Kind kind, string type, CancellationToken stop)
+    {
         var scores = new Dictionary<string, int>();
         await ReadSyncPagesAsync($"sync/ratings/{type}", row =>
         {
@@ -59,7 +64,7 @@ internal sealed partial class TraktClient
                 throw new InvalidDataException($"Trakt 的 {type} 个人评分格式异常。");
             scores.TryAdd($"{kind}:{id}", score);
         }, stop);
-        return new(revision, scores);
+        return scores;
     }
 
     public async Task<Media?> WatchedSeasonAsync(Media episode, CancellationToken stop)
@@ -110,21 +115,27 @@ internal sealed partial class TraktClient
     {
         const int requestedLimit = 250;
         var separator = path.Contains('?') ? '&' : '?';
+        int? last = null;
         for (int page = 1; ; page++)
         {
-            int? last = null;
             int limit = requestedLimit;
             var rows = await AuthedAsync($"{path}{separator}page={page}&limit={requestedLimit}", HttpMethod.Get,
                 null, stop, response =>
                 {
-                    if (response.Headers.TryGetValues("X-Pagination-Page-Count", out var pages) &&
-                        int.TryParse(pages.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out int count))
+                    if (response.Headers.TryGetValues("X-Pagination-Page-Count", out var pages))
+                    {
+                        if (!int.TryParse(pages.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out int count) ||
+                            last.HasValue && last != count)
+                            throw new InvalidDataException("Trakt 分页信息异常，请重新核对。");
                         last = count;
+                    }
                     if (response.Headers.TryGetValues("X-Pagination-Limit", out var limits) &&
                         int.TryParse(limits.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out int size) && size > 0)
                         limit = size;
                 });
             if (rows.ValueKind != JsonValueKind.Array) throw new InvalidDataException($"Trakt 返回的列表格式异常：{path}");
+            if (last is > 1 && rows.GetArrayLength() == 0)
+                throw new InvalidDataException("Trakt 未返回完整列表，请重新核对。");
             foreach (var row in rows.EnumerateArray()) read(row);
             if (rows.GetArrayLength() == 0 || (last is > 0 ? page >= last : last is null && rows.GetArrayLength() < limit))
                 return;

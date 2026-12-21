@@ -121,33 +121,45 @@ internal sealed class McpRatings(RatingSite site, McpClient client)
         return new(new(target, title, Text(result, "year"), type), stars);
     }
 
-    public async Task PublishAsync(string target, Kind kind, int stars, string comment, Action checkDraft,
+    public async Task<int?> ReadPersonalAsync(string target, Kind kind, CancellationToken stop)
+    {
+        if (site == RatingSite.Imdb) return (await ReadImdbAsync(target, kind, stop)).Stars;
+        var id = Id(target);
+        var record = await ReadDoubanAsync(id, stop);
+        var stars = Number(record, "rating");
+        if (Text(record, "id") != id || Text(record, "kind") != "movie" ||
+            Text(record, "status") is not ("none" or "wish" or "do" or "collect") ||
+            Field(record, "rating").ValueKind != JsonValueKind.Null && stars is not (>= 1 and <= 5))
+            throw InvalidReply();
+        return stars;
+    }
+
+    private Task<JsonElement> ReadDoubanAsync(string id, CancellationToken stop) =>
+        CallAsync("douban_record_get", new() { ["kind"] = "movie", ["id"] = id }, stop);
+
+    public async Task<int> PublishAsync(string target, Kind kind, int stars, string comment, Action checkDraft,
         Action beforeImdbWrite, CancellationToken stop)
     {
+        // Always recheck, including retries and titles just selected in the match dialog.
+        var existing = await ReadPersonalAsync(target, kind, stop);
+        checkDraft();
+        if (existing is int recorded) return recorded;
+
         var id = Id(target);
         if (site == RatingSite.Imdb)
         {
-            var before = await ReadImdbAsync(target, kind, stop);
-            checkDraft();
-            if (before.Stars == stars) return;
             beforeImdbWrite();
             var result = await CallAsync("set_my_rating", new() { ["title_id"] = id, ["rating"] = stars }, stop);
             if (Text(result, "id") != id || Number(result, "rating") != stars ||
                 (await ReadImdbAsync(target, kind, stop)).Stars != stars)
                 throw new InvalidOperationException("尚未从 IMDb 回读到这次评分。");
-            return;
+            return stars;
         }
 
-        Task<JsonElement> ReadDouban() => CallAsync("douban_record_get", new() { ["kind"] = "movie", ["id"] = id }, stop);
         bool Matches(JsonElement data) => Text(data, "id") == id && Text(data, "kind") == "movie" &&
             Text(data, "status") == "collect" && Number(data, "rating") == stars &&
             (comment.Length == 0 || NormalizeComment(Text(data, "comment")) == NormalizeComment(comment));
 
-        var existing = await ReadDouban();
-        if (Text(existing, "id") != id || Text(existing, "kind") != "movie" ||
-            Text(existing, "status") is not ("none" or "wish" or "do" or "collect")) throw InvalidReply();
-        checkDraft();
-        if (Matches(existing)) return;
         var args = new Dictionary<string, object?>
         {
             ["kind"] = "movie", ["id"] = id, ["status"] = "collect", ["rating"] = stars, ["dryRun"] = false
@@ -156,8 +168,9 @@ internal sealed class McpRatings(RatingSite site, McpClient client)
         var written = await CallAsync("douban_record_edit", args, stop);
         if (Field(written, "verified").ValueKind != JsonValueKind.True ||
             Field(written, "dryRun").ValueKind != JsonValueKind.False || !Matches(Field(written, "after")) ||
-            !Matches(await ReadDouban()))
+            !Matches(await ReadDoubanAsync(id, stop)))
             throw new InvalidOperationException("尚未从豆瓣回读到这次评分或短评。");
+        return stars;
     }
 
     private string Id(string target) => site.Subject(target) is string canonical

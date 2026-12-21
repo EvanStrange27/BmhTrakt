@@ -189,7 +189,7 @@ internal sealed partial class TraktClient
         return catalog;
     }
 
-    public async Task DeliverAsync(SyncJob job, CancellationToken stop)
+    public async Task<int?> DeliverAsync(SyncJob job, CancellationToken stop, Func<bool>? canRate = null)
     {
         var media = job.Media;
         var ids = new { trakt = media.Id };
@@ -197,7 +197,7 @@ internal sealed partial class TraktClient
         if (job.Action == "watch")
         {
             var past = await AuthedAsync($"sync/history/{media.Plural}/{media.Id}?limit=1", HttpMethod.Get, null, stop);
-            if (past.Items().Any()) return;
+            if (past.Items().Any()) return null;
             var payload = new Dictionary<string, object> { [media.Plural] = new[] { new { ids, watched_at = At() } } };
             var result = await AuthedAsync("sync/history", HttpMethod.Post, payload, stop);
             if (result.Prop("added").Number(media.Plural) is not > 0)
@@ -205,11 +205,18 @@ internal sealed partial class TraktClient
         }
         else if (job.Action == "rating")
         {
+            // A queued vote can outlive the window, the cache revision or a lost POST response.
+            var scores = await ReadPersonalScoresAsync(media.Kind, media.Plural, stop);
+            if (scores.TryGetValue(media.Key, out int recorded)) return recorded;
+            stop.ThrowIfCancellationRequested();
+            if (canRate?.Invoke() == false)
+                throw new InvalidOperationException("评分或同步设置已变更，请重新核对。");
             var payload = new Dictionary<string, object> { [media.Plural] = new[] { new { ids, rating = (int)job.Value, rated_at = At() } } };
             var result = await AuthedAsync("sync/ratings", HttpMethod.Post, payload, stop);
             if (result.Prop("added").Number(media.Plural) is not > 0 && result.Prop("updated").Number(media.Plural) is not > 0 &&
                 result.Prop("existing").Number(media.Plural) is not > 0)
                 throw new InvalidDataException("Trakt 没有确认保存此评分。");
+            return (int)job.Value;
         }
         else
         {
@@ -218,5 +225,6 @@ internal sealed partial class TraktClient
             var result = await AuthedAsync("scrobble/pause", HttpMethod.Post, payload, stop);
             if (result.Text("action") != "pause") throw new InvalidDataException("Trakt 没有确认保存续播进度。");
         }
+        return null;
     }
 }

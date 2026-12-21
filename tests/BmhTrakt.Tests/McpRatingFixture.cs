@@ -71,9 +71,10 @@ internal static partial class McpRatingChecks
                         value = new { metadata = new { userId = "mock", partial = false } };
                         break;
                     case "douban_record_get":
-                        value = Record(id);
+                        value = id == "103" ? new { id, kind = "movie", status = "collect" } : Record(id);
                         break;
                     case "douban_record_edit":
+                        if (id == "103" || douban.ContainsKey(id)) throw new InvalidOperationException("unexpected Douban write");
                         if (args.GetProperty("dryRun").GetBoolean() || Read("status") != "collect")
                             throw new InvalidOperationException("wrong Douban write arguments");
                         var comment = args.TryGetProperty("comment", out var supplied) ? supplied.GetString()! :

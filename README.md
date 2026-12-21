@@ -46,7 +46,9 @@ Exiting the BaoMiHua player on this PC starts an extra check after about two sec
 
 ## Ratings and notifications
 
-Choose a single score from **1 to 10**. The app uses the score for each destination below. A 9 or 10 becomes 5 stars on Douban, and an optional comment goes only to Douban.
+With live sync enabled, the pending list and rating form check your personal rating on each destination. The list loads nearby items as you scroll. Each site shows its own score on its original scale. For an unmatched title, choose **匹配条目并查询评分** to check your rating before picking any stars.
+
+Choose a single score from **1 to 10** for the sites you have yet to rate. A 9 or 10 becomes 5 stars on Douban. BmhTrakt checks again before sending or retrying. It preserves existing ratings and their Douban comments even when your draft differs. If a lookup fails, that site waits for a retry.
 
 | Rate | Destinations |
 | --- | --- |
@@ -54,7 +56,7 @@ Choose a single score from **1 to 10**. The app uses the score for each destinat
 | Episode | IMDb episode and Trakt episode |
 | Season | Trakt season and the corresponding Douban season entry |
 
-Each completed movie, episode and season gets its own invitation, including episodes marked watched when you advance. A season finale produces two invitations. Open **待评分** for pending ratings. Once all destinations confirm submission, the entry leaves the list. A partially submitted rating can be retried at the remaining sites. Uncertain matches, authorization problems, repeated sync failures and recovery also appear as Windows notifications.
+Each completed movie, episode and season gets its own invitation, including episodes marked watched when you advance. A season finale produces two invitations. Open **待评分** for pending ratings. Once every destination has a rating, the entry leaves the list. Uncertain matches, authorization problems, repeated sync failures and recovery also appear as Windows notifications.
 
 **待评分** shows items watched in the last seven days according to Trakt history, including plays synced from Baomihua. Season ratings use the finale's watch time. Existing qualifying entries are added quietly, and new completions trigger reminders. Existing personal Trakt scores are prefilled. The rating reminder is removed from Windows Notification Center once all destinations confirm submission.
 
