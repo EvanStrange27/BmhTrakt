@@ -225,12 +225,41 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
 
     // Refresh only missing episode IDs. The existing account snapshot, original
     // observation time, auto-sync baseline and all remote watches stay intact.
-    public async Task<WatchView> ResolveEpisodesAsync(Action<string> progress, CancellationToken stop)
+    public async Task<WatchView> ResolveEpisodesAsync(Action<string> progress, CancellationToken stop, bool repairOnly = false)
     {
         if (Storage.Load() is not { } old) throw new WatchFailure("请先扫描三端历史。");
         var profile = old.Snapshot.Accounts;
         using var session = connect(stop);
         session.Bind(profile);
+        var requests = WatchEpisodeRepair.Requests(old);
+        if (requests.Length > 0)
+        {
+            progress("正在核对 IMDb 账号和失效的单集编号…");
+            await session.VerifyTargetAsync(RatingSite.Imdb);
+            var repairs = new Dictionary<string, EpisodeMatch>();
+            foreach (var group in requests.GroupBy(r => r.Series))
+            {
+                stop.ThrowIfCancellationRequested();
+                var directory = await session.EpisodesAsync(group.Key);
+                foreach (var (task, series) in group)
+                    if (WatchEpisodeRepair.Resolve(old, task, series, directory) is { } proposal)
+                        repairs.Add(task.Media.Key, proposal);
+            }
+            stop.ThrowIfCancellationRequested();
+            if (Storage.Profile != profile) throw new WatchFailure("账号已变更，请恢复原账号。");
+            // Keep all unrelated episode links untouched. A replacement gets
+            // a new key and requires fresh confirmation before any write.
+            foreach (var (key, link) in repairs) old.Catalog.Repairs[key] = link;
+            old.Journal.Log("核对失效编号", $"核对 {requests.Length} 集，找到 {repairs.Count} 个候选，未写入平台");
+            Storage.Save(profile, old.Catalog);
+        }
+        if (repairOnly)
+        {
+            var result = WatchPlanner.Build(old.Snapshot, old.Catalog, old.Journal);
+            ReconcileQueue(result);
+            Storage.Save(profile, old.Journal);
+            return result;
+        }
         var resolver = new WatchResolver(session, old.Snapshot, old.Catalog, WatchIndex.Instance);
         try
         {
@@ -355,6 +384,7 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
         var data = view.Snapshot;
         ReconcileQueue(view);
         var tasks = Select(view, requested, false);
+        if (!j.Options.Automatic) j.Paused = false;
         if (tasks.Length != requested.Count) j.Log("本地复查", "跳过已完成或匹配发生变化的操作");
         try
         {
@@ -392,7 +422,7 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
         // can safely replay because each provider checks its target first.
         Storage.Save(data.Accounts, j);
         int pendingReceipts = 0;
-        bool batch = local;
+        int batchFrom = local ? 0 : int.MaxValue;
         long nextPreview = Environment.TickCount64 + 60000;
         for (int n = 0; n < tasks.Length; n++)
         {
@@ -414,7 +444,7 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
                     stop.ThrowIfCancellationRequested();
                     if (!live() || Storage.Profile != data.Accounts) throw new WatchFailure("账号或同步模式已变更，已停止写入。");
                 }
-                int count = batch ? tasks.Skip(n).Take(10).TakeWhile(t =>
+                int count = n >= batchFrom ? tasks.Skip(n).Take(10).TakeWhile(t =>
                     t is { Site: RatingSite.Imdb, AddWatch: true, Rating: null }).Count() : 0;
                 WatchReceipt[]? receipts = null;
                 if (count > 1)
@@ -426,11 +456,13 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
                             r is not { Watched: true } || r.Id != tasks[n + i].Id).Any())
                             throw new WatchFailure("IMDb 批量回读不完整。", code: "batch");
                     }
-                    catch (WatchFailure ex) when (ex.Code == "batch")
+                    catch (WatchFailure ex) when (ex.Code is "batch" or "batch_item")
                     {
-                        batch = false;
+                        // One stale title ID should only slow its own group.
+                        batchFrom = ex.Code == "batch_item" ? n + count : int.MaxValue;
                         receipts = null;
-                        progress("IMDb 批量结果未确认，改为逐项核对。");
+                        progress(ex.Code == "batch_item" ? "IMDb 本组有条目未确认，仅本组逐项核对。" :
+                            "IMDb 批量结果未确认，改为逐项核对。");
                     }
                 }
                 if (receipts is null)

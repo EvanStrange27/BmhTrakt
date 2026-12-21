@@ -217,18 +217,19 @@ internal sealed class WatchController
         Start(automatic: true);
     }
 
-    public void Start(bool automatic = false, HashSet<string>? requested = null, bool resolve = true, bool episodesOnly = false)
+    public void Start(bool automatic = false, HashSet<string>? requested = null, bool resolve = true, bool episodesOnly = false,
+        bool repairOnly = false)
     {
         if (Busy || exit.IsCancellationRequested) return;
-        running = RunAsync(automatic, requested, resolve, episodesOnly);
+        running = RunAsync(automatic, requested, resolve, episodesOnly || repairOnly, repairOnly);
     }
 
-    private async Task RunAsync(bool automatic, HashSet<string>? requested, bool resolve, bool episodesOnly)
+    private async Task RunAsync(bool automatic, HashSet<string>? requested, bool resolve, bool episodesOnly, bool repairOnly)
     {
         using var active = CancellationTokenSource.CreateLinkedTokenSource(exit);
         work = active;
         noMatch = false;
-        localRun = requested is not null;
+        localRun = requested is not null || repairOnly;
         Writing = automatic || requested is not null;
         Message = episodesOnly ? "正在用已有预览核对 IMDb 单集目录…" :
             requested is not null ? "正在从本地队列核对目标账号…" : "开始读取观看记录…";
@@ -244,7 +245,7 @@ internal sealed class WatchController
                 loaded = true;
                 Changed?.Invoke();
             });
-            var result = await Task.Run(() => episodesOnly ? engine.ResolveEpisodesAsync(Report, active.Token) :
+            var result = await Task.Run(() => episodesOnly ? engine.ResolveEpisodesAsync(Report, active.Token, repairOnly) :
                 engine.RunAsync(automatic, requested, resolve, Report, active.Token, Preview));
             var failures = result.Rows.Count(r => Matches(r, "failed"));
             var deferred = result.Rows.Count(r => Matches(r, "deferred"));
@@ -252,7 +253,7 @@ internal sealed class WatchController
             Message = Writing ? $"本轮结束，仍有 {result.Rows.Count(r => r.Pending)} 行待同步，{failures} 行失败，{deferred} 行待重试。" :
                 episodesOnly ? $"单集目录核对完成，{result.Rows.Count(r => r.Review)} 行需确认。未写入平台。" :
                 $"预览完成，{matches} 行待匹配。未向平台写入。";
-            if (requested is null && result.Journal.CatalogWarning is string warning)
+            if (!localRun && result.Journal.CatalogWarning is string warning)
                 Message += (episodesOnly || !resolve ? " 上次全量扫描时，" : " ") + warning;
             view = result;
             loaded = true;

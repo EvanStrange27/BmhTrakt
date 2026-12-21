@@ -58,6 +58,13 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
                 episodeLinks[key] = link;
             }
         }
+        foreach (var (key, repair) in catalog.Repairs)
+        {
+            if (!media.TryGetValue(key, out var original) ||
+                !WatchEpisodeRepair.Valid(snapshot, catalog, key, repair, original)) continue;
+            media[key] = original with { Imdb = repair.Title.Id };
+            episodeLinks[key] = repair;
+        }
         foreach (var (ep, title, series, evidence) in WatchExtraEpisodes.Match(snapshot, catalog, journal, media))
         {
             media[ep.Key] = ep with { Imdb = title.Id };
@@ -205,7 +212,8 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
             if (season is not null) watch.AddRange(season.Signals.Where(k => k == "D:" + season.DoubanId || k == "I:" + season.ImdbId));
             var at = t?.At ?? Earlier(d?.At, i?.At) ?? season?.At;
             var tr = TraktScore(m);
-            var score = SharedRating(tr, i?.Rating, d?.Rating);
+            var score = episodeLinks.GetValueOrDefault(m.Key)?.Replaces is not null
+                ? null : SharedRating(tr, i?.Rating, d?.Rating);
             var tasks = new List<WatchOperation>();
             var origin = $"{m.Imdb}/{db}/{parent}/{season?.DoubanId}";
             bool wrongType = m.Imdb is not null && snapshot.Imdb.ContainsKey(m.Imdb) && i is null;

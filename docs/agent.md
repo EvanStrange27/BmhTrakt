@@ -28,6 +28,7 @@ MCP 工具名在命令前加 `bmhtrakt_`，单词之间用下划线。例如 `ra
 | `watch status` | 查询扫描进度、上次读取时间、三端条数、待同步操作数、待匹配数、错误和警告。 |
 | `watch restore` | 从 1.5.3 起，核对三个登录账号并恢复对应的本地预览。不会读取观看历史列表或提交操作。 |
 | `watch episodes` | 从 1.5.2 起，使用已有预览补查 IMDb 单集目录，保留原始扫描时间。没有预览时返回 `no_preview`。 |
+| `watch repair` | 从 1.6.2 起，仅复核已确认但读不到详情的 IMDb 单集。按需查相关剧的 IMDb 分集目录，不刷新历史或提交标记。 |
 | `watch list --filter pending` | 读取本机预览。支持 `all`、`pending`、`review`、`match`、`failed`、`deferred`、`excluded`、`done` 和分页参数。 |
 | `watch plan --target imdb --scope queued` | 从本地生成单个目标平台的计划，返回操作数、待补评分数、待补已看数和计划摘要。 |
 | `watch apply --target imdb --scope queued --mode live --plan <摘要>` | 实际提交指定计划。只在用户授权后执行，保留目标已有评分。 |
@@ -61,6 +62,7 @@ MCP 工具名在命令前加 `bmhtrakt_`，单词之间用下划线。例如 `ra
 3. `started` 表示后台已启动。通过 `watch_status` 等待 `busy=false`，区分实际错误 `failed` 与后续未尝试的 `deferred`。`scanWarning` 来自上次扫描。短暂网络故障先退避再核验。若仍中断，等服务恢复后对同一目标重新生成 `queued` 计划。遇到登录失效时可按用户要求用 `bmhtrakt_watch_login` 打开对应窗口。
 4. `bmhtrakt_watch_candidates` 的 `summary.plan` 覆盖全部分页。核对每一页后才可用 `bmhtrakt_watch_confirm` 保存有授权的季度对应关系。两个命令也支持同一 `key` 以单独确认。优先处理原队列，避免修改匹配后旧操作失效。仅从已看整剧推断单集或复制整剧评分均不适用。
 5. 从 1.6.1 起，豆瓣已看季度如果首集 IMDb 编号、首播年、集数和完整正片目录都通过核验，可在确认匹配后分别审阅两端的缺集操作。没有集数的豆瓣候选只可用于已有完整双端观看记录的单季剧评分关联。确认前先核对每项 `evidence`，写入后再查看是否生成了新的季度评分操作。
+6. IMDb 原始单集编号无法取得详情时，可单独调用 `bmhtrakt_watch_repair`。只有缺少详情且不涉及评分的已确认操作会触发目录查询。新编号须满足父剧相同、季集号相同、首播日唯一对应且没有其他映射占用。新操作进入 `review`，旧授权不转移。确认后请用新计划补齐。与其他目标无关的单组异常只影响该组的核验速度。
 
 ## 更新和重启
 

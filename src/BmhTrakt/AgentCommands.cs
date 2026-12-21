@@ -106,11 +106,12 @@ internal sealed partial class TrayApp
                     return Reply.Success(watch.Status(), "started", "正在核对账号，请通过 watch status 查看结果。");
                 case "watch_scan":
                 case "watch_episodes":
+                case "watch_repair":
                     if (watch.Busy || authorizing || mcpSignIns.Count > 0) return Busy();
-                    if (name == "watch_episodes" && watch.View is null)
+                    if (name != "watch_scan" && watch.View is null)
                         return Reply.Error("no_preview", "请先扫描三端历史。");
                     watch.Start(resolve: !request.Arguments.TryGetValue("resolve", out var resolve) || resolve.GetBoolean(),
-                        episodesOnly: name == "watch_episodes");
+                        episodesOnly: name == "watch_episodes", repairOnly: name == "watch_repair");
                     return Reply.Success(watch.Status(), "started", "后台只读扫描已启动，请通过 watch status 查看结果。");
                 case "ratings_check":
                     return await CheckRatingAsync(request.Text("key")!);

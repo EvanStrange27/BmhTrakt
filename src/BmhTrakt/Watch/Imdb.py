@@ -179,14 +179,18 @@ def watches(api, req):
         if missing:
             grouped(api, req, missing, mark=True)
             states.update(grouped(api, req, missing))
-        check(all(s['watched'] for s in states.values()), 'batch')
+        check(all(s['watched'] for s in states.values()), 'batch_item')
         return [dict(id=s['id'], watched=True, rating=s['rating']) for s in states.values()]
     except ImdbError as ex:
         if failure(ex) in ('network', 'login', 'limit'):
             raise
+        if failure(ex) in ('missing', 'verify'):
+            raise ValueError('batch_item') from ex
     except ValueError as ex:
         if str(ex) in ('account', 'login'):
             raise
+        if str(ex) in ('batch_item', 'mapping', 'missing', 'verify'):
+            raise ValueError('batch_item') from ex
     except (KeyError, TypeError, AttributeError):
         pass
     # Unsupported aliases, missing titles and partial acknowledgements need
@@ -284,7 +288,7 @@ if __name__ == '__main__':
         except ImdbError as ex:
             res = {'error': failure(ex)}
         except ValueError as ex:
-            res = {'error': str(ex) if str(ex) in ('login', 'account', 'missing', 'verify', 'mapping', 'batch') else 'schema'}
+            res = {'error': str(ex) if str(ex) in ('login', 'account', 'missing', 'verify', 'mapping', 'batch', 'batch_item') else 'schema'}
         except Exception:
             res = {'error': 'schema'}
         print(json.dumps(res, ensure_ascii=True), flush=True)

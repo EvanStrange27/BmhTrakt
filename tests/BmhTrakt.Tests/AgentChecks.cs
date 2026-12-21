@@ -54,6 +54,8 @@ internal static class AgentChecks
             Run("watch_restore", new { owner = "untrusted" }).Code == "invalid_arguments" &&
             Call("watch_list", new { filter = "review" }).Validate() is null &&
             Run("watch_episodes").Code == "no_preview" &&
+            Run("watch_repair").Code == "no_preview" &&
+            Run("watch_repair", new { mode = "live" }).Code == "invalid_arguments" &&
             Call("open", new { view = "watch" }).Validate() is null &&
             Run("watch_scan", new { mode = "live" }).Code == "invalid_arguments" &&
             Run("watch_list", new { filter = "untrusted" }).Code == "invalid_arguments" &&

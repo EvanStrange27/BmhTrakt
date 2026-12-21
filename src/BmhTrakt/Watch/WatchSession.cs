@@ -171,7 +171,7 @@ internal sealed class WatchSession(LocalStore store, SyncRunner runner, TraktCli
 
     public Task<ExternalEpisode[]> EpisodesAsync(string id) => Locked(RatingSite.Imdb, () =>
     {
-        Guard(false);
+        Guard(false, RatingSite.Imdb);
         return imdb.EpisodesAsync(id, accounts!.Imdb, stop);
     }, stop);
 

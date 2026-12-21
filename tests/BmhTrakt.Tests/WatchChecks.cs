@@ -77,6 +77,7 @@ internal static class WatchChecks
         await Destinations(check);
         WatchCandidateChecks.Run(check);
         WatchDoubanCandidateChecks.Run(check);
+        WatchRepairChecks.Run(check);
         await Login(check);
         await Restart(check);
         await CatalogOnly(check);
@@ -358,8 +359,11 @@ internal static class WatchChecks
             mock.OnVerify = null;
             mock.TargetChecks.Clear();
             mock.Data = mock.Data with { Accounts = Accounts with { Douban = "offline" } };
+            var batchStarts = new List<int>();
             mock.Batch = async tasks =>
             {
+                batchStarts.Add(mock.Writes.Count);
+                if (mock.Writes.Count == 0) throw new WatchFailure("retired ID", code: "batch_item");
                 check(tasks.Length <= 10 && tasks.All(t => t.Rating is null && t.Site == RatingSite.Imdb),
                     "only small IMDb watch-only batches are submitted");
                 if (mock.Writes.Count == 20)
@@ -372,6 +376,7 @@ internal static class WatchChecks
                 return await Task.WhenAll(tasks.Select(mock.WriteAsync));
             };
             var complete = await engine.RunAsync(false, db.Load()!.Journal.Approved, true, _ => { }, default);
+            check(batchStarts.SequenceEqual([0, 10, 20]), "an item-specific failure falls back for one batch only");
             check(mock.Writes.Count == 25 && mock.HistoryReads == 0 && mock.TargetChecks is [RatingSite.Imdb] &&
                 !complete.Rows.Any(r => r.Pending) && complete.Rows.Count(r => r.Done) == 25 &&
                 db.Load()!.Snapshot.Imdb.Values.All(i => i.Parent == series && i.Season == 1) &&

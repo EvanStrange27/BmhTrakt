@@ -90,7 +90,7 @@ internal sealed class WatchService(RatingSite site) : IDisposable
                     "verify" => "写入尚未确认，下次先回读。",
                     "schema" => "返回格式变化，已暂停。",
                     "network" => "连接中断，已保留进度。",
-                    "batch" => "分组写入未能全部核对，请切换为逐条核对。",
+                    "batch" or "batch_item" => "分组写入未能全部核对，请切换为逐条核对。",
                     _ => "助手返回未知错误，已暂停。"
                 };
                 throw new WatchFailure(site.Name() + " · " + reason, code is not ("missing" or "mapping" or "verify"), code);

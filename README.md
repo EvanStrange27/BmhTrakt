@@ -43,6 +43,8 @@ Trakt receives the source timestamp where available. Date-only Douban entries us
 
 The app compares the parent IMDb ID, season and episode numbers, episode counts and air dates. For independently completed Trakt seasons with a corresponding IMDb series mark, it also checks complete season ranges and existing episode IDs to reconcile missing dates or different numbering. See **需确认** for the proposed positions and supporting evidence. These proposals are unchecked by default even when syncing the entire backlog. They require a separate confirmation before use.
 
+If an approved IMDb episode no longer returns title details, **核对单集** can look up its series directory. A replacement must match the parent, episode position and unique air date. It requires new confirmation and can only add a watch.
+
 SQLite stores the local preview, mappings, exclusions, queue and last 500 log entries per account combination. Signing back into the same account restores the preview after verification. If a previous version lost the preview after sign-in, open **跨平台同步** after upgrading. If verification fails, retry with **恢复上次预览** when the connection recovers. Restoration keeps the original scan time and does not read the history lists or submit watches or ratings.
 
 Only a preview matching all three accounts can be restored. A new combination requires a scan. If automatic sync is paused after recovery, review it in **同步设置** before resuming. **同步设置 → 清除跨平台缓存** permanently clears the current combination's local data and preferences.

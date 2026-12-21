@@ -147,7 +147,7 @@ class AdapterTest(unittest.TestCase):
                     dict(batch, items=[dict(t, rating=6)]), dict(batch, items=[dict(t, add=False)]),
                     dict(batch, items=[dict(t, owner='other')]), dict(batch, items=[dict(t, kind='episode')])]
         rows, calls = self.grouped(commands)
-        self.assertEqual([r['error'] for r in rows], ['batch'] * 5 + ['account', 'batch'])
+        self.assertEqual([r['error'] for r in rows], ['batch'] * 5 + ['account', 'batch_item'])
         self.assertEqual(calls, [['WatchBatch', [t['id']]]])
         changed = dict(batch, owner='old', items=[dict(item, owner='old') for item in batch['items']])
         rows, calls = self.grouped([changed])
@@ -161,7 +161,7 @@ class AdapterTest(unittest.TestCase):
         self.assertTrue(all(t['watched'] for t in rows[1]['data']))
         self.assertEqual([c[0] for c in calls], ['WatchBatch', 'MarkBatch', 'WatchBatch'])
         rows, calls = self.grouped([batch, *batch['items']], 'partial')
-        self.assertEqual(rows[0], {'error': 'batch'})
+        self.assertEqual(rows[0], {'error': 'batch_item'})
         self.assertTrue(all(t['data']['watched'] for t in rows[1:]))
         self.assertEqual([c[1] for c in calls if c[0] == 'MarkTitle'], [['tt3333333']])
 
@@ -176,7 +176,8 @@ class AdapterTest(unittest.TestCase):
         ]:
             with self.subTest(code=code, detail=detail):
                 rows, calls = self.grouped([batch], ('WatchBatch', code, detail))
-                self.assertEqual(rows, [{'error': 'batch' if expected in ('schema', 'missing') else expected}])
+                grouped_error = {'schema': 'batch', 'missing': 'batch_item'}.get(expected, expected)
+                self.assertEqual(rows, [{'error': grouped_error}])
                 self.assertEqual(len(calls), 1)
                 rows, calls = self.grouped([batch['items'][1]], ('WatchTitle', code, detail))
                 self.assertEqual(rows, [{'error': expected}])
