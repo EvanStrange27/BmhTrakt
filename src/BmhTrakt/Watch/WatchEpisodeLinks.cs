@@ -10,6 +10,7 @@ internal sealed record EpisodeMatch(string Series, ExternalEpisode Title, bool B
     public bool ByPosition { get; init; }
     public string? ReviewEvidence { get; init; }
     public string? Replaces { get; init; }
+    public WatchEditionEvidence? Edition { get; init; }
     public string Note => $"IMDb 第 {Title.Season} 季第 {Title.Episode} 集" +
         (ReviewEvidence is not null ? $" · {ReviewEvidence}，仅补已看，需手动确认" :
             ByPosition ? " · 全季集数、季集号和首播日对应，需手动确认" :

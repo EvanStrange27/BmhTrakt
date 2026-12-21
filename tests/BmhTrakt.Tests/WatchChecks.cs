@@ -78,6 +78,7 @@ internal static class WatchChecks
         WatchCandidateChecks.Run(check);
         WatchDoubanCandidateChecks.Run(check);
         WatchRepairChecks.Run(check);
+        await WatchEditionChecks.RunAsync(check);
         await Login(check);
         await Restart(check);
         await CatalogOnly(check);

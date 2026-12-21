@@ -25,6 +25,11 @@ internal static class WatchCandidates
         var claimed = catalog.Confirmed.Values.Select(c => c.Douban).OfType<string>()
             .Concat(rows.Where(r => r.Media is not null).Select(r => r.DoubanId).OfType<string>()).ToHashSet();
         var result = new List<WatchCandidate>();
+        // A match justified by the complete set of episode IDs must not
+        // authorize a series-level link or transfer ratings between editions.
+        var differentEditions = catalog.Repairs.Where(pair =>
+            data.Trakt.TryGetValue(pair.Key, out var source) && source.ShowImdb != pair.Value.Series)
+            .SelectMany(pair => new[] { data.Trakt[pair.Key].ShowImdb, pair.Value.Series }).ToHashSet();
 
         WatchRow? Available(string key) => !catalog.IgnoredDrafts.Contains(key) && !journal.Excluded.Contains(key) &&
             byKey[key].Count() == 1 && !byKey[key].First().Excluded ? byKey[key].First() : null;
@@ -38,7 +43,8 @@ internal static class WatchCandidates
 
         foreach (var show in catalog.Shows.Values)
         {
-            if (show.Imdb is not { } series || RatingSites.ImdbTitle(series) is null || shows[series].Count() != 1 ||
+            if (show.Imdb is not { } series || differentEditions.Contains(series) ||
+                RatingSites.ImdbTitle(series) is null || shows[series].Count() != 1 ||
                 external.Contains(series) || journal.Excluded.Contains("I:" + series)) continue;
             // A prior review of a different season changes the series row's
             // status. It does not invalidate this season's independent proof.
@@ -100,6 +106,8 @@ internal static class WatchCandidates
             }
         }
         WatchDoubanCandidates.Add(view, result, WatchIndex.Instance);
+        result.RemoveAll(candidate => candidate.Link.Media.ShowId is int id &&
+            catalog.Shows.TryGetValue(id, out var show) && differentEditions.Contains(show.Imdb));
         return result.OrderBy(c => c.Key, StringComparer.Ordinal).ToArray();
     }
 }

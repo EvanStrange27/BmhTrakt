@@ -158,7 +158,7 @@ internal sealed class WatchSession(LocalStore store, SyncRunner runner, TraktCli
 
     public Task<WatchTitle?> DetailAsync(RatingSite site, string id) => Locked(site, () =>
     {
-        Guard(false);
+        Guard(false, site);
         return site == RatingSite.Douban ? douban.DetailAsync(id, accounts!.Douban, stop) :
             imdb.DetailAsync(id, accounts!.Imdb, stop);
     }, stop);

@@ -242,8 +242,14 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
                 stop.ThrowIfCancellationRequested();
                 var directory = await session.EpisodesAsync(group.Key);
                 foreach (var (task, series) in group)
-                    if (WatchEpisodeRepair.Resolve(old, task, series, directory) is { } proposal)
-                        repairs.Add(task.Media.Key, proposal);
+                {
+                    // If an entire set of independently watched episode IDs
+                    // contradicts the show's parent, a date alone is unsafe.
+                    var proposal = WatchEditionRepair.RequiresEditionCheck(old, task, series, directory)
+                        ? await WatchEditionRepair.ResolveAsync(old, task, series, directory, session)
+                        : WatchEpisodeRepair.Resolve(old, task, series, directory);
+                    if (proposal is not null) repairs.Add(task.Media.Key, proposal);
+                }
             }
             stop.ThrowIfCancellationRequested();
             if (Storage.Profile != profile) throw new WatchFailure("账号已变更，请恢复原账号。");

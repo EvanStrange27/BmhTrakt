@@ -107,7 +107,8 @@ internal sealed record WatchOperation(Media Media, RatingSite Site, string Id, b
     // An approval never survives a change of target, action, score, visibility or mapping.
     public string Key => $"{Media.Key}|{Target}|{AddWatch}|{Rating}|{Private}|{Origin}|{ExpectedImdb}/{ExpectedCount}|" +
         (Link is not null ? $"{Link.Series}/{Link.Title.Season}/{Link.Title.Episode}/{Link.BySequence}|" +
-            (Link.Replaces is string old ? $"repair-v1/{old}|" :
+            (Link.Edition is not null ? $"edition-v1/{Link.Replaces}|" :
+                Link.Replaces is string old ? $"repair-v1/{old}|" :
                 Link.ByPosition ? "position|" : Link.ReviewEvidence is not null ? "range-v1|" : "") :
             SeasonReview ? "review|" : "") +
         (Site == RatingSite.Trakt && AddWatch ? At?.ToUnixTimeSeconds() : null);

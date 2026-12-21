@@ -55,8 +55,14 @@ internal static class WatchEpisodeRepair
 
     // A successful repair no longer has the original queue entry or error.
     // Recheck persisted evidence against the current source and receipt.
-    public static bool Valid(WatchSnapshot snapshot, WatchCatalog catalog, string key, EpisodeMatch link, Media original)
+    public static bool Valid(WatchSnapshot snapshot, WatchCatalog catalog, string key, EpisodeMatch link, Media original,
+        WatchJournal? journal = null)
     {
+        if (link.Edition is { } evidence)
+            return link.BySequence && !link.ByPosition && !string.IsNullOrWhiteSpace(link.ReviewEvidence) &&
+                original.Key == key && original.Imdb == link.Replaces && Source(snapshot, catalog, original, evidence.OriginalSeries) &&
+                !OwnedElsewhere(snapshot, catalog, key, link.Title.Id) &&
+                WatchEditionRepair.Valid(snapshot, catalog, original, link, evidence, journal);
         var t = link.Title;
         if (!link.BySequence || link.ByPosition || string.IsNullOrWhiteSpace(link.ReviewEvidence) ||
             original.Key != key || link.Replaces is null || original.Imdb != link.Replaces ||

@@ -56,7 +56,7 @@ internal sealed record Command(string Name, string Description, bool ReadOnly, b
         new("watch_scan", "开始三端观看历史只读预览，后台完成，不提交已看和评分。用 watch status 查看进度", false, true,
             new Argument("resolve", "是否联网补全条目匹配，默认是", false, "boolean")),
         new("watch_episodes", "用已有预览补查 IMDb 单集编号，只查询 IMDb 目录，不访问豆瓣或提交标记", false, true),
-        new("watch_repair", "仅复核之前无法取得详情的 IMDb 单集编号，按父剧、季集号和首播日生成需确认候选，不提交标记", false, true),
+        new("watch_repair", "复核之前无法取得详情的 IMDb 单集编号，核对季集号、首播日或完整目录中唯一缺集，生成需确认候选，不提交标记", false, true),
         new("watch_list", "分页查看本地三端预览，可能包含片名和评分", true, false, Limit, Offset,
             new Argument("source", "只看该平台已看的条目及其展开的单集", false, Choices: ["all", "douban", "trakt", "imdb"]),
             new Argument("kind", "作品类型", false, Choices: ["all", "movie", "episode", "season", "unknown"]),

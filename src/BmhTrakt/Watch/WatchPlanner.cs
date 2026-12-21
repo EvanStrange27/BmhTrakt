@@ -61,7 +61,7 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
         foreach (var (key, repair) in catalog.Repairs)
         {
             if (!media.TryGetValue(key, out var original) ||
-                !WatchEpisodeRepair.Valid(snapshot, catalog, key, repair, original)) continue;
+                !WatchEpisodeRepair.Valid(snapshot, catalog, key, repair, original, journal)) continue;
             media[key] = original with { Imdb = repair.Title.Id };
             episodeLinks[key] = repair;
         }
