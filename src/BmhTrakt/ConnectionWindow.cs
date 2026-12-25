@@ -283,7 +283,8 @@ internal sealed partial class TrayApp
         catch (Exception error) when (!exit.IsCancellationRequested)
         {
             if (serviceLabels.TryGetValue("Trakt", out var label))
-                label.Text = error is OperationCanceledException ? "授权超时，可重新打开登录。" : error.Message;
+                label.Text = error is OperationCanceledException ? "授权超时，可重新打开登录。" :
+                    TraktHttpHandler.ConnectionProblem(error) ?? error.Message;
         }
         finally { authorizing = false; }
     }
@@ -319,7 +320,7 @@ internal sealed partial class TrayApp
             };
         }
         catch (Exception e) when (!exit.IsCancellationRequested && e is HttpRequestException or OperationCanceledException)
-        { network = "连接失败"; }
+        { network = TraktHttpHandler.ConnectionProblem(e) ?? "连接失败"; }
         catch (OperationCanceledException) when (exit.IsCancellationRequested) { return; }
 
         var login = "未授权";
@@ -333,6 +334,7 @@ internal sealed partial class TrayApp
             }
             catch (Exception e) when (!exit.IsCancellationRequested)
             {
+                network = TraktHttpHandler.ConnectionProblem(e) ?? network;
                 login = e is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
                     or HttpStatusCode.BadRequest } ? "授权需更新" : "授权暂未验证";
                 if (runner.Live && e is HttpRequestException { StatusCode: HttpStatusCode.Unauthorized })

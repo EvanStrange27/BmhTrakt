@@ -342,6 +342,7 @@ finally
     foreach (var suffix in new[] { "", "-wal", "-shm" })
         if (File.Exists(database + suffix)) File.Delete(database + suffix);
 }
+await TraktHttpChecks.RunAsync(Check);
 await ResumeChecks.RunAsync(Check);
 await RatingSyncChecks.RunAsync(Check);
 await ManualBatchChecks.RunAsync(Check);

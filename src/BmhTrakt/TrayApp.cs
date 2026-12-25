@@ -21,7 +21,7 @@ internal sealed partial class TrayApp : Application
     private const string AppName = "爆米花同步";
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private readonly CancellationTokenSource exit = new();
-    private readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(12) };
+    private readonly HttpClient http = new(new TraktHttpHandler()) { Timeout = TimeSpan.FromSeconds(12) };
     private readonly LocalStore store;
     private readonly RecentReader reader;
     private readonly TraktClient trakt;

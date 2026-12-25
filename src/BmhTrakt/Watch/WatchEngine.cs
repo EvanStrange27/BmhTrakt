@@ -549,7 +549,7 @@ internal sealed class WatchEngine(LocalStore store, Func<bool> live, Func<Cancel
         HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden } => "请检查 Trakt 授权。",
         HttpRequestException { StatusCode: HttpStatusCode.NotFound } => "Trakt 未找到指定条目。",
         HttpRequestException { StatusCode: { } code } => $"Trakt 请求失败（HTTP {(int)code}），请稍后重试。",
-        HttpRequestException => "Trakt 连接失败，请检查网络后重新扫描。",
+        HttpRequestException e => TraktHttpHandler.ConnectionProblem(e) ?? "Trakt 连接失败，请检查网络后重新扫描。",
         InvalidDataException e when e.Message.StartsWith("Trakt ", StringComparison.Ordinal) &&
             !e.Message.Contains('/') && e.Message.Length < 65 => e.Message,
         InvalidDataException => "Trakt 返回的记录或分页不完整，已停止。请重新扫描。",
