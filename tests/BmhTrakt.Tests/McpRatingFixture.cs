@@ -71,6 +71,13 @@ internal static partial class McpRatingChecks
                         value = new { metadata = new { userId = "mock", partial = false } };
                         break;
                     case "douban_record_get":
+                        if (id == "104")
+                        {
+                            result = new { isError = true, content = new[] { new { type = "text",
+                                text = "无法验证本地登录态，已阻止本次操作：Network request failed for https://hidden.example/" } } };
+                            await Console.Out.WriteLineAsync(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = requestId, result }));
+                            continue;
+                        }
                         value = id == "103" ? new { id, kind = "movie", status = "collect" } : Record(id);
                         break;
                     case "douban_record_edit":

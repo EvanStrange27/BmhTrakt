@@ -218,6 +218,8 @@ internal sealed class McpRatings(RatingSite site, McpClient client)
             bool Has(params string[] phrases) => phrases.Any(phrase => error.Contains(phrase, StringComparison.OrdinalIgnoreCase));
             if (Has("anti-bot", "challenge", "验证码", "访问验证", "风控"))
                 throw new RatingToolException($"请完成 {site.Name()} 的访问验证后重试。", "challenge");
+            if (site == RatingSite.Douban && Has("network request failed", "network_error", "fetch failed", "ECONNRESET"))
+                throw new RatingToolException("豆瓣连接中断，请检查网络或代理后再试。", "wait");
             if (Has("auth_required", "requires sign", "session expired", "authenticated imdb cookies", "未登录", "登录已过期",
                 "重新登录", "未找到本地登录态", "运行 login", "douban login", "imdb-auth", "invalid login", "授权已失效"))
                 throw new RatingToolException($"请先在设置中登录 {site.Name()}。", "login");

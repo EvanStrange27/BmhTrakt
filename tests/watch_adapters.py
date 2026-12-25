@@ -1,6 +1,7 @@
 """Offline JSON-lines contract and write tests. No accounts or network calls."""
 import hashlib
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -231,6 +232,31 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(catalog['data'], dict(parent=query['id'], total=1, cursor=None, owner=OWNER, items=[
                 dict(id='tt1122334', season=2, episode=9, date='2025-02-04')]))
             self.assertEqual([other['error'], rejected['error']], ['account', 'mapping'])
+
+    def test_douban_network(self):
+        # MCP runs its commands in a second Node process. Simulate both levels
+        # without sending any requests or opening a login window.
+        env = dict(os.environ, NODE_OPTIONS='--import=' + (BRIDGE / 'DoubanNetwork.mjs').as_uri())
+        probe = """
+            const dns = require('node:dns');
+            const assert = require('node:assert/strict');
+            const failures = require('node:diagnostics_channel').channel('undici:client:connectError');
+            const fail = (hostname, code, protocol='https:') =>
+                failures.publish({connectParams: {hostname, protocol}, error: {code}});
+            dns.setDefaultResultOrder('verbatim');
+            fail('notdouban.com', 'ECONNRESET');
+            fail('www.douban.com.example.org', 'ECONNRESET');
+            fail('movie.douban.com', 'ECONNRESET', 'http:');
+            fail('www.douban.com', 'CERT_HAS_EXPIRED');
+            fail('www.douban.com', 'ENOTFOUND');
+            assert.equal(dns.getDefaultResultOrder(), 'verbatim');
+            fail('www.douban.com', 'ECONNRESET');
+            assert.equal(dns.getDefaultResultOrder(), 'ipv6first');
+            fail('movie.douban.com', 'ECONNABORTED');
+            assert.equal(dns.getDefaultResultOrder(), 'ipv4first');
+        """
+        spawn = "require('node:child_process').execFileSync(process.execPath, ['-e',process.argv[1]])"
+        subprocess.run(['node', '-e', spawn, probe], env=env, check=True, timeout=10)
 
     def test_douban(self):
         with tempfile.TemporaryDirectory() as temp:

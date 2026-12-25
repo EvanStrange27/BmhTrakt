@@ -17,7 +17,7 @@
     <Compile Include="../AgentProtocol/*.cs" Link="AgentProtocol/%(Filename)%(Extension)" />
     <EmbeddedResource Include="AudienceRatings/*.js" />
     <EmbeddedResource Include="Watch/Wikidata.tsv.gz" LogicalName="BmhTrakt.Watch.Wikidata.gz" />
-    <Content Include="Watch/Imdb.py;Watch/Douban.mjs" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Watch/Imdb.py;Watch/Douban.mjs;Watch/DoubanNetwork.mjs" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
     <PackageReference Include="ModelContextProtocol.Core" Version="2.4.1" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.28" />

@@ -6,6 +6,19 @@ internal static partial class McpRatingChecks
 {
     public static async Task RunAsync(Action<bool, string> check)
     {
+        const string network = """{"ok":false,"error":{"command":"login","code":"NETWORK_ERROR","message":"private data"}}""";
+        var problem = McpProcess.DoubanLoginError(network);
+        check(problem?.Contains("网络") == true && !problem.Contains("private") &&
+            McpProcess.DoubanLoginError(network.Replace("NETWORK_ERROR", "AUTH_REQUIRED")) is null,
+            "Douban login maps network errors separately and does not echo account data");
+        check(McpProcess.DoubanLoginError("请在浏览器完成登录") is null &&
+            McpProcess.DoubanLoginError("{invalid") is null && McpProcess.DoubanLoginError(null) is null &&
+            McpProcess.DoubanLoginError(network.Replace("login", "whoami")) is null,
+            "Douban login ignores prompts, invalid lines and unrelated commands");
+        check(McpProcess.DoubanLoginError(network.Replace("NETWORK_ERROR", "HTTP_ERROR")
+            .Replace("private data", "Anti-bot challenge"))?.Contains("访问验证") == true,
+            "Douban access challenges remain distinct from connection resets");
+
         var path = Environment.ProcessPath!;
         var start = new ProcessStartInfo(path)
         {
@@ -61,6 +74,13 @@ internal static partial class McpRatingChecks
         try { await douban.PublishAsync("https://movie.douban.com/subject/103/", Kind.Movie, 3, "", () => { }, BeforeWrite, stop); }
         catch (InvalidOperationException) { failedRead = true; }
         check(failedRead, "an incomplete Douban record cannot be treated as unrated");
+        bool networkFailure = false;
+        try { await douban.ReadPersonalAsync("https://movie.douban.com/subject/104/", Kind.Movie, stop); }
+        catch (RatingToolException e)
+        {
+            networkFailure = e.State == "wait" && e.Message.Contains("网络") && !e.Message.Contains("hidden");
+        }
+        check(networkFailure, "a Douban profile connection failure does not ask the user to sign in again");
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         void SimulateTimeout()

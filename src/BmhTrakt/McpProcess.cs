@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using ModelContextProtocol.Client;
@@ -79,6 +81,11 @@ internal sealed class McpProcess : IAsyncDisposable
             [Path.Combine(AppContext.BaseDirectory, "Watch", "Douban.mjs"), Path.GetDirectoryName(entry)!] :
             [entry, command, .. args]);
         douban.Environment["DOUBAN_CLI_HOME"] = DoubanSession;
+        douban.StandardErrorEncoding = Encoding.UTF8;
+        // The MCP server spawns another Node process for each call. Pass the same
+        // network handling to those children, the login window and the watch adapter.
+        var network = new Uri(Path.Combine(AppContext.BaseDirectory, "Watch", "DoubanNetwork.mjs"));
+        douban.Environment["NODE_OPTIONS"] = "--import=" + network.AbsoluteUri;
         return douban;
     }
 
@@ -96,9 +103,10 @@ internal sealed class McpProcess : IAsyncDisposable
         return start;
     }
 
-    private static Process Start(ProcessStartInfo start)
+    private static Process Start(ProcessStartInfo start, DataReceivedEventHandler? onError = null)
     {
         var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动 MCP 进程。");
+        if (onError is not null) process.ErrorDataReceived += onError;
         process.BeginErrorReadLine();
         return process;
     }
@@ -135,7 +143,7 @@ internal sealed class McpProcess : IAsyncDisposable
         if (site == RatingSite.Douban)
         {
             await RunAsync(CreateStartInfo(site, "login", "--launch", "--browser", "edge", "--json"),
-                TimeSpan.FromMinutes(4), "豆瓣登录未完成，请在浏览器完成登录或访问验证后重试。", stop);
+                TimeSpan.FromMinutes(4), "豆瓣登录未完成，请在浏览器完成登录或访问验证后重试。", stop, DoubanLoginError);
             return true;
         }
 
@@ -149,15 +157,39 @@ internal sealed class McpProcess : IAsyncDisposable
         }, stop);
     }
 
-    private static async Task RunAsync(ProcessStartInfo start, TimeSpan limit, string failure, CancellationToken stop)
+    internal static string? DoubanLoginError(string? line)
     {
-        var process = Start(start);
+        // The CLI interleaves interactive prompts and JSON on stderr. Do not
+        // display or store the original message, which can contain account data.
+        if (line is not { Length: > 0 and <= 16384 } || line[0] != '{') return null;
+        try
+        {
+            using var document = JsonDocument.Parse(line);
+            var error = document.RootElement.Prop("error");
+            if (error.Text("command") != "login") return null;
+            return error.Text("code") switch
+            {
+                "NETWORK_ERROR" => "豆瓣账号验证时连接中断，请检查网络或代理后再试。",
+                "HTTP_ERROR" when error.Text("message")?.Contains("challenge", StringComparison.OrdinalIgnoreCase) == true =>
+                    "豆瓣要求访问验证，请在浏览器中完成验证后再试。",
+                "HTTP_ERROR" => "豆瓣暂时无法确认登录状态，请稍后再试。",
+                _ => null
+            };
+        }
+        catch (JsonException) { return null; }
+    }
+
+    private static async Task RunAsync(ProcessStartInfo start, TimeSpan limit, string failure, CancellationToken stop,
+        Func<string?, string?>? describeError = null)
+    {
+        string? problem = null;
+        var process = Start(start, describeError is null ? null : (_, e) => problem ??= describeError(e.Data));
         try
         {
             var drained = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, stop);
             await process.WaitForExitAsync(stop).WaitAsync(limit, stop);
             await drained;
-            if (process.ExitCode != 0) throw new InvalidOperationException(failure);
+            if (process.ExitCode != 0) throw new InvalidOperationException(problem ?? failure);
         }
         finally { Close(process); }
     }
