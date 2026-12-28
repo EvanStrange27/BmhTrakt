@@ -63,6 +63,28 @@ internal static class WatchUiChecks
             var content = (DependencyObject)window.Content;
             var table = Find<DataGrid>(content).Single();
             check(table.Items.Count == 1207 && Find<DataGridRow>(table).Count() < 50, "virtualize preview rows");
+            var settings = window.OptionsDialog(controller.View!);
+            Render(settings, 540, 550, folder, "options");
+            var options = (DependencyObject)settings.Content;
+            var interval = Find<TextBox>(options).Single();
+            var save = Find<Button>(options).Single(button => Equals(button.Content, "保存设置"));
+            interval.Text = "0";
+            check(!save.IsEnabled && Find<Button>(options).Any(button => button.IsCancel),
+                "an invalid interval disables saving without trapping the user");
+            interval.Text = "120";
+            check(save.IsEnabled, "correcting the interval enables saving");
+            settings.Close();
+            var history = window.HistoryDialog();
+            Render(history, 640, 305, folder, "history");
+            check(Find<TextBlock>((DependencyObject)history.Content).Any(label => label.Text.Contains("还没有同步记录")),
+                "empty history explains the current account scope");
+            history.Close();
+            var mapping = window.MatchDialog(controller.View!, controller.View!.Rows.First(row => row.Media is null));
+            Render(mapping, 560, 540, folder, "match");
+            check(Find<TextBox>((DependencyObject)mapping.Content).All(input =>
+                System.Windows.Automation.AutomationProperties.GetName(input).Length > 0),
+                "every match field includes its platform in the accessible name");
+            mapping.Close();
             var review = window.ReviewDialog(controller.View!,controller.View!.Rows.SelectMany(row => row.Tasks).ToArray());
             Render(review, 690, 710, folder, "confirm");
             var confirm = (DependencyObject)review.Content;
@@ -112,7 +134,14 @@ internal static class WatchUiChecks
                 "search by an alternate title from another service");
             Find<TextBox>(content).Single().Text = "tt0111161";
             check(table.Items.Count == 1 && ((WatchLine)table.Items[0]).Row.Key == "Movie:90", "filter by IMDb ID");
-            Find<TextBox>(content).Single().Text = "";
+            var type = Find<ComboBox>(content).Single();
+            type.SelectedIndex = 2;
+            Render(window, 822, 525, folder, "filtered");
+            var reset = Find<Button>(content).Single(button => Equals(button.Content, "清除筛选"));
+            check(table.Items.Count == 0 && reset.Visibility == Visibility.Visible, "offer a way out of an empty search");
+            reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            check(table.Items.Count == 1207 && type.SelectedIndex == 0 && Find<TextBox>(content).Single().Text == "",
+                "reset search together with type and status filters");
             window.Close();
             var small = new WatchWindow(controller, () => { });
             Render(small, 822, 525, folder, "small");
@@ -194,6 +223,12 @@ internal static class WatchUiChecks
         body.Arrange(new Rect(0, 0, width, height));
         body.UpdateLayout();
         if (folder is null) return;
+        // WPF resolves automatic DataGrid column widths on a deferred layout pass.
+        if (window is WatchWindow)
+        {
+            window.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+            body.UpdateLayout();
+        }
         var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
         var drawing = new DrawingVisual();
         using (var dc = drawing.RenderOpen())

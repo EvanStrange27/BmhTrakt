@@ -83,9 +83,9 @@ internal sealed partial class TraktClient(LocalStore store, HttpClient http)
                 var query = HttpUtility.ParseQueryString(target[1..]);
                 if (query["state"] != expectedState) continue;
                 var code = query["code"];
-                var message = code is not null ? "Authorization received. Return to the Windows app." : "Authorization declined.";
-                var body = Encoding.UTF8.GetBytes(message);
-                var header = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n" +
+                var body = Encoding.UTF8.GetBytes(AuthorizationPage(code is not null));
+                var header = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n" +
+                    "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n" +
                     $"Content-Length: {body.Length}\r\nConnection: close\r\n\r\n");
                 await stream.WriteAsync(header, timeout.Token);
                 await stream.WriteAsync(body, timeout.Token);
@@ -94,6 +94,43 @@ internal sealed partial class TraktClient(LocalStore store, HttpClient http)
             catch (OperationCanceledException) when (!stop.IsCancellationRequested) { }
             catch (IOException) when (!stop.IsCancellationRequested) { }
         }
+    }
+
+    private static string AuthorizationPage(bool received)
+    {
+        string title = received ? "已收到 Trakt 授权结果" : "未完成 Trakt 授权";
+        string next = received ? "确认登录状态" : "重新登录";
+        string symbol = received ? "M7 12l3 3 7-7" : "M8 12h8";
+        return $$"""
+            <!doctype html>
+            <html lang="zh-CN">
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <link rel="icon" href="data:,">
+            <title>{{title}} · 爆米花同步</title>
+            <style>
+              :root { color-scheme: light dark; --bg: #f5f5f9; --text: #20202b; --muted: #606072; --accent: #5841bf; }
+              @media (prefers-color-scheme: dark) {
+                :root { --bg: #17171c; --text: #f4f4f7; --muted: #b4b4c1; --accent: #c3b9ff; }
+              }
+              body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg);
+                     color: var(--text); font: 1.0625rem/1.6 system-ui, "Microsoft YaHei UI", sans-serif; }
+              main { padding: 1.5rem; text-align: center; text-wrap: balance; }
+              svg { display: block; width: 3rem; margin: auto; color: var(--accent); }
+              h1 { font-size: 1.75rem; line-height: 1.3; margin: 1rem 0 .5rem; }
+              p { color: var(--muted); margin: 0; }
+              span { display: inline-block; }
+              @media (prefers-contrast: more) { p { color: inherit; } }
+            </style>
+            <main>
+              <svg aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round">
+                <circle cx="12" cy="12" r="11"/><path d="{{symbol}}"/>
+              </svg>
+              <h1>{{title}}</h1>
+              <p>现在可以关闭此页，回到<span>「爆米花同步」</span>{{next}}。</p>
+            </main>
+            </html>
+            """;
     }
 
     private async Task<TraktToken> FetchTokenAsync(object payload, CancellationToken stop)

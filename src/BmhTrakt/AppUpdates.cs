@@ -5,13 +5,11 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows;
 using System.Windows.Forms;
 using BmhTrakt.Agent;
 using Velopack;
 using Velopack.Locators;
 using Velopack.Sources;
-using MessageBox = System.Windows.MessageBox;
 
 namespace BmhTrakt;
 
@@ -103,14 +101,14 @@ internal sealed partial class TrayApp
         if (!menu.Enabled || updating || agentExiting) return;
         updating = true;
         menu.Enabled = false;
-        const string title = "爆米花同步 · 检查更新";
+        var ui = new Ui();
         try
         {
             var manager = NewUpdateManager();
             if (!manager.IsInstalled)
             {
-                if (MessageBox.Show("此副本从源码运行。打开 GitHub 下载带更新功能的安装版？", title,
-                    MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+                if (ui.Confirm(null, "下载 Windows 安装版？", "当前从源码运行。安装版支持在托盘中检查和安装更新。",
+                    "打开 GitHub"))
                     TraktClient.OpenBrowser(UpdateRepository + "/releases/latest");
                 return;
             }
@@ -122,23 +120,28 @@ internal sealed partial class TrayApp
                 if (stopping) return;
                 if (available is null)
                 {
-                    MessageBox.Show($"当前已是最新稳定版（{manager.CurrentVersion}）。", title);
+                    ui.Inform("已是最新版本", $"当前稳定版为 {manager.CurrentVersion}。");
                     return;
                 }
-                if (MessageBox.Show($"发现 {available.TargetFullRelease.Version}。下载此版本？", title,
-                    MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+                var target = available.TargetFullRelease;
+                if (!ui.Confirm(null, $"发现新版本 {target.Version}",
+                    $"当前版本 {manager.CurrentVersion}。下载完成后可以选择重启时间。", "下载更新", "稍后")) return;
                 menu.Text = "正在下载更新…";
-                await manager.DownloadUpdatesAsync(available, cancelToken: exit.Token);
-                update = available.TargetFullRelease;
+                IProgress<int> progress = new Progress<int>(percent =>
+                {
+                    if (!stopping && updating) menu.Text = $"正在下载更新  {percent}%";
+                });
+                await manager.DownloadUpdatesAsync(available, progress.Report, exit.Token);
+                update = target;
             }
             if (stopping) return;
             if (CannotExit || agentAction is not null)
             {
-                MessageBox.Show("更新已就绪。完成当前操作后，从托盘退出并重新启动即可更新。", title);
+                ui.Inform("更新已就绪", "完成当前操作后，从托盘退出并重新启动即可更新。");
                 return;
             }
-            if (MessageBox.Show($"版本 {update.Version} 已就绪。立即重启应用以更新？选择“否”会在下次启动时更新。",
-                title, MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+            if (ui.Confirm(null, "重启并安装更新？", $"版本 {update.Version} 已下载。也可以在下次启动时安装。",
+                "立即重启", "下次启动时安装"))
             {
                 if (CannotExit || agentAction is not null) return;
                 manager.WaitExitThenApplyUpdates(update, silent: false, restart: true);
@@ -148,7 +151,7 @@ internal sealed partial class TrayApp
         catch (OperationCanceledException) when (exit.IsCancellationRequested) { }
         catch (Exception ex) when (!stopping)
         {
-            MessageBox.Show(ex.Message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            ui.Inform("无法完成更新", ex.Message);
         }
         finally
         {

@@ -13,12 +13,14 @@ namespace BmhTrakt;
 
 internal sealed class AudienceRatingPanel : StackPanel
 {
-    private sealed class RatingRow(Grid row, TextBlock value, string description)
+    private sealed class RatingRow(Ui ui, Grid row, TextBlock value, string description)
     {
         public int LoadVersion { get; set; }
-        public void Show(string text, int? episodeCount = null)
+        public void Show(string text, int? episodeCount = null, bool scored = false)
         {
             value.Text = text;
+            value.FontWeight = scored ? FontWeights.SemiBold : FontWeights.Normal;
+            value.Foreground = scored ? ui.Text : ui.Muted;
             row.ToolTip = episodeCount is int count ? $"{description}（{count} 集参与计算）" : description;
             AutomationProperties.SetName(value, $"{row.ToolTip} {text}");
         }
@@ -26,10 +28,11 @@ internal sealed class AudienceRatingPanel : StackPanel
         public Hyperlink ShowMatch(Action match)
         {
             Show("");
-            var link = new Hyperlink(new Run("待匹配")) { ToolTip = "选择豆瓣整季条目" };
+            var link = new Hyperlink(new Run("待匹配")) { Foreground = ui.AccentText, ToolTip = "选择豆瓣整季条目" };
             AutomationProperties.SetName(link, "选择豆瓣整季条目");
             link.Click += (_, _) => match();
             value.Inlines.Add(link);
+            AutomationProperties.SetName(value, $"{description} 待匹配");
             return link;
         }
     }
@@ -64,7 +67,7 @@ internal sealed class AudienceRatingPanel : StackPanel
             row.Children.Add(value);
             Children.Add(row);
             var description = site == RatingSite.Imdb && kind == Kind.Season ? "IMDb 本季单集均分" : site.Name() + " 观众评分";
-            var display = new RatingRow(row, value, description);
+            var display = new RatingRow(ui, row, value, description);
             display.Show("加载中…");
             rows.Add(site, display);
         }
@@ -97,6 +100,6 @@ internal sealed class AudienceRatingPanel : StackPanel
         string text = score?.Value is decimal value
             ? Math.Round(value, 1, MidpointRounding.AwayFromZero).ToString("0.0", CultureInfo.InvariantCulture)
             : score is null ? "暂不可用" : "暂无评分";
-        row.Show(text, score?.EpisodeCount);
+        row.Show(text, score?.EpisodeCount, scored: score?.Value is not null);
     }
 }

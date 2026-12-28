@@ -55,9 +55,8 @@ internal sealed partial class TrayApp
             else if (check.Viewer != viewer && owner is null) result = new("viewer");
             else
             {
-                if (check.Viewer != viewer && MessageBox.Show(owner!,
-                        "请确认当前登录的是提交这条评分时使用的 IMDb 账号。",
-                        "核对 IMDb 评分", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+                if (check.Viewer != viewer && !new Ui().Confirm(owner, "核对 IMDb 评分",
+                        "请确认当前登录的是提交这条评分时使用的 IMDb 账号。", "确认并核对"))
                     return;
                 await using var process = await McpProcess.OpenAsync(RatingSite.Imdb, stop);
                 var rating = await new McpRatings(RatingSite.Imdb, process.Client).ReadImdbAsync(check.Target, draft.Media.Kind, stop);

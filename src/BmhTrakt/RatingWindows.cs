@@ -4,8 +4,11 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -14,12 +17,18 @@ namespace BmhTrakt;
 internal sealed partial class TrayApp
 {
     private readonly Dictionary<string, Window> ratingWindows = new();
+    private Window? ratingInbox;
 
     private void ShowInbox()
     {
-        var window = CreateInboxWindow(store, OpenRating, CheckPersonalAsync, exit.Token);
-        window.Show();
-        window.Activate();
+        if (ratingInbox is null)
+        {
+            ratingInbox = CreateInboxWindow(store, OpenRating, CheckPersonalAsync, exit.Token);
+            ratingInbox.Closed += (_, _) => ratingInbox = null;
+            ratingInbox.Show();
+        }
+        if (ratingInbox.WindowState == WindowState.Minimized) ratingInbox.WindowState = WindowState.Normal;
+        ratingInbox.Activate();
     }
 
     internal static Window CreateInboxWindow(LocalStore store, Action<Draft> openRating,
@@ -30,7 +39,23 @@ internal sealed partial class TrayApp
         body.RowDefinitions.Add(new() { Height = GridLength.Auto });
         body.RowDefinitions.Add(new());
         var header = new StackPanel();
-        header.Children.Add(ui.Label("待评分", 27));
+        var top = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        top.ColumnDefinitions.Add(new() { MinWidth = 150 });
+        top.ColumnDefinitions.Add(new() { MaxWidth = 260, Width = new GridLength(1.6, GridUnitType.Star) });
+        var heading = ui.Row();
+        heading.Margin = new Thickness(0, 0, 18, 0);
+        heading.Children.Add(ui.Label("待评分", 26));
+        var count = ui.Label("", 15, muted: true);
+        count.Margin = new Thickness(10, 3, 0, 0);
+        count.VerticalAlignment = VerticalAlignment.Center;
+        heading.Children.Add(count);
+        top.Children.Add(heading);
+        var search = ui.Input();
+        var find = ui.Search(search, "搜索片名");
+        Grid.SetColumn(find, 1);
+        find.VerticalAlignment = VerticalAlignment.Center;
+        top.Children.Add(find);
+        header.Children.Add(top);
         var receipts = new StackPanel();
         header.Children.Add(new ScrollViewer { Content = receipts, MaxHeight = 110,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
@@ -69,19 +94,43 @@ internal sealed partial class TrayApp
             if (store.ReadPendingRatings(DateTimeOffset.UtcNow).FirstOrDefault(item => item.Media.Key == draft.Media.Key)
                 is { } latest) openRating(latest);
         }, check is null ? null : CheckOnce);
-        var empty = ui.Label("目前没有待评分条目。", muted: true);
+        var empty = ui.Label("", 16, muted: true);
+        empty.TextAlignment = TextAlignment.Center;
+        empty.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetRow(cards, 1);
         Grid.SetRow(empty, 1);
         body.Children.Add(cards);
         body.Children.Add(empty);
-        var window = ui.Window("爆米花同步 · 待评分", 570, 740, body, scrollable: false);
+        var window = ui.Window("爆米花同步 · 待评分", 620, 740, body, scrollable: false);
+        window.MinHeight = Math.Min(window.Height, 370);
         bool closed = false;
         int refreshQueued = 0;
+
+        void Filter()
+        {
+            var term = search.Text.Trim();
+            cards.Items.Filter = term.Length == 0 ? null :
+                item => item is Draft draft && draft.Media.Label.Contains(term, StringComparison.OrdinalIgnoreCase);
+            int matches = cards.Items.Count;
+            count.Text = matches.ToString();
+            empty.Text = term.Length == 0 ? "目前没有待评分条目。" : "没有找到匹配的作品。";
+            cards.Visibility = matches == 0 ? Visibility.Collapsed : Visibility.Visible;
+            empty.Visibility = matches == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+        search.TextChanged += (_, _) => Filter();
+        window.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.F || Keyboard.Modifiers != ModifierKeys.Control) return;
+            search.Focus();
+            search.SelectAll();
+            e.Handled = true;
+        };
 
         void Refresh()
         {
             var pending = store.ReadPendingRatings(DateTimeOffset.UtcNow);
-            if (account != store.CurrentAccount)
+            bool accountChanged = account != store.CurrentAccount;
+            if (accountChanged)
             {
                 account = store.CurrentAccount;
                 checks.Clear();
@@ -94,13 +143,15 @@ internal sealed partial class TrayApp
                 foreach (var prior in current.Where(d => !remaining.Contains(d.Media.Key)))
                 {
                     var completed = store.FindDraft(prior.Media.Key);
-                    if (completed?.FullyPublished() == true)
-                        receipts.Children.Insert(0, ui.Label($"{completed.Media.Label} · {RatingInboxList.Status(completed)}", muted: true));
+                    if (completed?.FullyPublished() != true) continue;
+                    var receipt = ui.Label($"{completed.Media.Label} · {RatingInboxList.Status(completed)}", 13);
+                    receipt.Foreground = ui.Success;
+                    receipts.Children.Insert(0, receipt);
                 }
             }
             cards.ItemsSource = pending;
-            cards.Visibility = pending.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-            empty.Visibility = pending.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (accountChanged) search.Clear();
+            Filter();
         }
 
         void QueueRefresh()
@@ -145,25 +196,37 @@ internal sealed partial class TrayApp
         var targets = RatingSites.For(media.Kind);
         var ui = new Ui();
         var body = ui.Body();
+        body.Margin = new Thickness(26, 22, 26, 0);
         var heading = media.Kind switch { Kind.Movie => "电影评分", Kind.Season => "整季评分", _ => "单集评分" };
-        var headingText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        headingText.Children.Add(ui.Label(heading, muted: true));
-        headingText.Children.Add(ui.Label(media.Label, 24));
-        var header = new Grid();
+        var header = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+        header.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        header.RowDefinitions.Add(new());
         header.ColumnDefinitions.Add(new());
         header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        header.Children.Add(headingText);
+        var title = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        title.Children.Add(ui.Label(heading, 13, muted: true));
+        title.Children.Add(ui.Label(media.Label, 24));
+        Grid.SetRowSpan(title, 2);
+        header.Children.Add(title);
         var audience = media.Kind == Kind.Movie ? null : new AudienceRatingPanel(ui, media.Kind);
         if (audience is not null)
         {
+            var caption = ui.Label("观众评分", 13, muted: true);
+            caption.HorizontalAlignment = HorizontalAlignment.Right;
+            Grid.SetColumn(caption, 1);
+            header.Children.Add(caption);
+            audience.VerticalAlignment = VerticalAlignment.Top;
+            Grid.SetRow(audience, 1);
             Grid.SetColumn(audience, 1);
             header.Children.Add(audience);
         }
         body.Children.Add(header);
         var form = new StackPanel();
-        var stars = new WrapPanel { Margin = new Thickness(0, 7, 0, 8) };
+        var stars = new UniformGrid { Rows = 1, Columns = 10, Margin = new Thickness(0, 5, 0, 6) };
+        AutomationProperties.SetName(stars, "你的评分");
         var scoreRow = new DockPanel();
         var scoreLabel = ui.Label("", 18);
+        scoreLabel.Foreground = ui.AccentText;
         scoreLabel.HorizontalAlignment = HorizontalAlignment.Right;
         DockPanel.SetDock(scoreLabel, Dock.Right);
         scoreRow.Children.Add(scoreLabel);
@@ -173,7 +236,11 @@ internal sealed partial class TrayApp
         var comment = media.Kind == Kind.Episode ? null : ui.Input(draft.Comment, multi: true);
         if (comment is not null)
         {
-            form.Children.Add(ui.Label("豆瓣短评（可选）"));
+            var prompt = ui.Label("豆瓣短评（可选）");
+            prompt.Margin = new Thickness(0, 10, 0, 3);
+            form.Children.Add(prompt);
+            AutomationProperties.SetLabeledBy(comment, prompt);
+            comment.MaxHeight = 155;
             form.Children.Add(comment);
         }
         body.Children.Add(ui.Card(form));
@@ -185,46 +252,88 @@ internal sealed partial class TrayApp
         var needsMatch = new HashSet<RatingSite>();
         foreach (var target in targets)
         {
+            if (destinations.Children.Count != 0)
+                destinations.Children.Add(new Border { Height = 1, Background = ui.Border, Margin = new Thickness(0, 6, 0, 6) });
             var row = new DockPanel();
             var brand = ui.ServiceHeading(target.Name());
             brand.MinWidth = 105;
             DockPanel.SetDock(brand, Dock.Left);
             row.Children.Add(brand);
             var label = ui.Label("", muted: true);
+            label.TextAlignment = TextAlignment.Right;
             label.VerticalAlignment = VerticalAlignment.Center;
+            AutomationProperties.SetLiveSetting(label, AutomationLiveSetting.Polite);
             row.Children.Add(label);
             labels.Add(target, label);
             destinations.Children.Add(row);
         }
-        body.Children.Add(ui.Card(destinations));
+        var platforms = ui.Card(destinations);
+        platforms.Padding = new Thickness(16, 8, 16, 8);
+        body.Children.Add(platforms);
         var summary = ui.Label("", muted: true);
-        body.Children.Add(summary);
-        var window = ui.Window($"爆米花同步 · {heading}", 622, 710, body);
+        AutomationProperties.SetLiveSetting(summary, AutomationLiveSetting.Polite);
+        var layout = new Grid();
+        layout.RowDefinitions.Add(new());
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        layout.Children.Add(Ui.Scroll(body));
+        var footer = new StackPanel { Margin = new Thickness(26, 4, 26, 18) };
+        Grid.SetRow(footer, 1);
+        var feedback = Ui.Scroll(summary);
+        feedback.MaxHeight = 80;
+        footer.Children.Add(feedback);
+        bool previewSaved = false;
+        void ShowSummary(string text = "", Brush? tone = null)
+        {
+            previewSaved = false;
+            summary.Text = text;
+            summary.Foreground = tone ?? ui.Muted;
+            feedback.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            if (feedback.IsVisible) feedback.ScrollToTop();
+        }
+        ShowSummary();
+        layout.Children.Add(footer);
+        var window = ui.Window($"爆米花同步 · {heading}", 622, 710, layout, scrollable: false);
+        window.MaxHeight = window.Height;
+        window.Height = double.NaN;
+        window.SizeToContent = SizeToContent.Height;
         bool busy = false;
         bool matching = false;
         int? selection = draft.Stars;
         var lifetime = CancellationTokenSource.CreateLinkedTokenSource(exit.Token);
         var windowStop = lifetime.Token;
         Task<EpisodeAudience>? episodeDetails = null;
-        var buttons = ui.Row();
+        var buttons = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
         var submit = ui.Button("提交评分", primary: true);
-        buttons.Children.Add(submit);
+        submit.Margin = new Thickness(0, 3, 0, 3);
         var save = ui.Button("保存草稿", (_, _) =>
         {
-            if (store.CurrentAccount == account) store.SaveRatingInput(draft, selection, comment?.Text ?? "", false);
+            if (store.CurrentAccount == account && store.FindDraft(key)?.FullyPublished() != true)
+                store.SaveRatingInput(draft, selection, comment?.Text ?? "", false);
             window.Close();
         });
         buttons.Children.Add(save);
-        body.Children.Add(buttons);
+        buttons.Children.Add(submit);
+        footer.Children.Add(buttons);
 
         submit.Click += async (_, _) => await SubmitAsync();
         ratingWindows.Add(key, window);
         bool closed = false;
         void OnRatingChanged() => window.Dispatcher.InvokeAsync(() => { if (!closed) Refresh(); }, DispatcherPriority.DataBind);
+        void OnModeChanged()
+        {
+            // A settings window can switch modes while the editor stays open.
+            // Never leave a "draft only" notice on an action that now publishes.
+            ShowSummary();
+            Refresh();
+            if (window.IsLoaded && runner.Live && !busy && !matching)
+                foreach (var site in targets) _ = LoadPersonalAsync(site);
+        }
+        SyncModeChanged += OnModeChanged;
         store.RatingsChanged += OnRatingChanged;
         window.Closed += (_, _) =>
         {
             closed = true;
+            SyncModeChanged -= OnModeChanged;
             store.RatingsChanged -= OnRatingChanged;
             lifetime.Cancel();
             lifetime.Dispose();
@@ -301,7 +410,7 @@ internal sealed partial class TrayApp
         {
             if (busy || matching || checking.Contains(site) || store.CurrentAccount != account || windowStop.IsCancellationRequested) return;
             matching = true;
-            summary.Text = "";
+            ShowSummary();
             Refresh();
             try
             {
@@ -323,7 +432,7 @@ internal sealed partial class TrayApp
             catch (OperationCanceledException) when (windowStop.IsCancellationRequested) { }
             catch (Exception error)
             {
-                if (!windowStop.IsCancellationRequested) summary.Text = error.Message;
+                if (!windowStop.IsCancellationRequested) ShowSummary(error.Message, ui.Danger);
             }
             finally
             {
@@ -345,28 +454,39 @@ internal sealed partial class TrayApp
                     if (site != RatingSite.Douban || audienceCache.DoubanTarget(media) is not null) _ = LoadAudienceAsync(site);
         };
 
+        void DrawStars(int? preview = null)
+        {
+            var score = preview ?? selection;
+            for (int i = 0; i < stars.Children.Count; i++)
+            {
+                var choice = (Button)stars.Children[i];
+                bool selected = selection == i + 1;
+                choice.IsTabStop = i == (selection ?? 1) - 1;
+                choice.Content = score > i ? "★" : "☆";
+                choice.Background = score == i + 1 ? ui.Tint : Brushes.Transparent;
+                choice.Foreground = score > i ? ui.AccentText : ui.Muted;
+                AutomationProperties.SetItemStatus(choice, selected ? "已选中" : "");
+            }
+            scoreLabel.Text = preview.HasValue && preview != selection ? $"预览 {preview} / 10" :
+                selection.HasValue ? $"{selection} / 10" : "— / 10";
+        }
+
         void Refresh()
         {
             if (store.CurrentAccount != account)
             {
                 form.IsEnabled = save.IsEnabled = submit.IsEnabled = false;
                 audience?.EnableDoubanMatch(false);
-                summary.Text = "Trakt 账号已切换，请重新打开评分。";
+                ShowSummary("Trakt 账号已切换，请重新打开评分。", ui.Warning);
                 return;
             }
             var current = store.FindDraft(key) ?? draft;
             selection ??= current.Stars;
-            for (int i = 0; i < stars.Children.Count; i++)
-            {
-                var choice = (Button)stars.Children[i];
-                choice.Content = selection > i ? "★" : "☆";
-                choice.Background = selection == i + 1 ? ui.Accent : ui.Surface;
-                choice.Foreground = selection == i + 1 ? Brushes.White : selection > i ? ui.Accent : ui.Muted;
-            }
-            scoreLabel.Text = selection is int score ? $"{score} / 10" : "";
+            DrawStars();
             foreach (var site in targets)
             {
                 var label = labels[site];
+                label.Foreground = current.Published(site) ? ui.Success : ui.Muted;
                 if (current.Published(site)) { label.Text = current.RecordedLabel(site); continue; }
                 if (checking.Contains(site)) { label.Text = "正在查询个人评分…"; continue; }
                 var platformScore = selection is int value ? $"{site.Stars(value)}/{site.Stars(10)}  ·  " : "";
@@ -376,7 +496,8 @@ internal sealed partial class TrayApp
                     (needsMatch.Contains(site) ? "" : personal.GetValueOrDefault(site) ?? status));
                 if (needsMatch.Contains(site) && !busy && !matching)
                 {
-                    var match = new Hyperlink(new Run("匹配条目并查询评分"));
+                    var match = new Hyperlink(new Run("匹配条目并查询评分")) { Foreground = ui.AccentText };
+                    AutomationProperties.SetName(match, $"匹配{site.Name()}条目并查询评分");
                     match.Click += async (_, _) => await MatchAsync(site);
                     label.Inlines.Add(match);
                 }
@@ -388,37 +509,77 @@ internal sealed partial class TrayApp
                 submit.Content = check.CanSubmit ? "重新提交评分" :
                     targets.Any(site => site != RatingSite.Imdb && !current.Published(site)) ? "核对 IMDb 并提交其余平台" : "核对 IMDb 评分";
             }
-            if (allDone) summary.Text = "所有目标平台均已评分。";
+            if (allDone) ShowSummary("所有目标平台均已评分。", ui.Success);
+            else if (!runner.Live && summary.Text.Length == 0) ShowSummary("预览模式下，提交评分只会保存草稿。");
             submit.IsEnabled = !busy && !matching && checking.Count == 0 && selection.HasValue && !allDone;
-            form.IsEnabled = save.IsEnabled = !busy && !allDone;
+            submit.Visibility = allDone ? Visibility.Collapsed : Visibility.Visible;
+            form.IsEnabled = !busy && !allDone;
+            save.Content = allDone ? "关闭" : "保存草稿";
+            save.IsEnabled = !busy;
             if (comment is not null) comment.IsEnabled = !current.DoubanDone;
             audience?.EnableDoubanMatch(!busy && !matching && !current.DoubanDone);
         }
+        void SelectScore(int picked)
+        {
+            selection = picked;
+            messages.Clear();
+            ShowSummary();
+            Refresh();
+        }
+        stars.MouseLeave += (_, _) => DrawStars();
         for (int i = 1; i <= 10; i++)
         {
             int picked = i;
-            var choice = ui.Button("☆", (_, _) => { selection = picked; messages.Clear(); summary.Text = ""; Refresh(); });
+            var choice = ui.Button("☆", (_, _) => SelectScore(picked));
+            choice.FontFamily = new FontFamily("Segoe UI Symbol");
+            choice.FontSize = 23;
+            choice.Padding = choice.Margin = choice.BorderThickness = new Thickness(0);
+            choice.MinHeight = 40;
             choice.ToolTip = $"{picked} 星";
-            System.Windows.Automation.AutomationProperties.SetName(choice, $"{picked} 星");
+            AutomationProperties.SetName(choice, $"{picked} 星");
+            AutomationProperties.SetHelpText(choice, "用左右方向键调整星级");
+            choice.MouseEnter += (_, _) => { if (choice.IsEnabled) DrawStars(picked); };
+            choice.PreviewKeyDown += (_, e) =>
+            {
+                if (Keyboard.Modifiers != ModifierKeys.None) return;
+                int next = e.Key switch
+                {
+                    Key.Left or Key.Down => Math.Max(1, picked - 1),
+                    Key.Right or Key.Up => Math.Min(10, picked + 1),
+                    Key.Home => 1,
+                    Key.End => 10,
+                    _ => 0
+                };
+                if (next == 0) return;
+                SelectScore(next);
+                stars.Children[next - 1].Focus();
+                e.Handled = true;
+            };
             stars.Children.Add(choice);
         }
-        if (comment is not null) comment.TextChanged += (_, _) => { messages.Remove(RatingSite.Douban); Refresh(); };
+        if (comment is not null) comment.TextChanged += (_, _) =>
+        {
+            if (!messages.Remove(RatingSite.Douban) && !previewSaved) return;
+            if (previewSaved) ShowSummary();
+            Refresh();
+        };
 
         async Task SubmitAsync()
         {
             if (busy || matching || checking.Count != 0 || selection is not int score ||
                 store.FindDraft(key)?.FullyPublished() == true) return;
-            if (account != store.CurrentAccount) { summary.Text = "Trakt 账号已切换，请重新打开评分。"; return; }
+            if (account != store.CurrentAccount) { ShowSummary("Trakt 账号已切换，请重新打开评分。", ui.Warning); return; }
             if (!runner.Live)
             {
                 draft = store.SaveRatingInput(draft, score, comment?.Text ?? "", false);
-                summary.Text = "已保存草稿。在托盘设置中启用实际同步后即可发布。";
+                ShowSummary("已保存草稿。在托盘设置中启用实际同步后即可发布。", ui.Success);
+                previewSaved = true;
                 return;
             }
             var stop = lifetime.Token;
             busy = true;
             messages.Clear();
-            summary.Text = "";
+            ShowSummary();
             try
             {
                 draft = store.SaveRatingInput(draft, score, comment?.Text ?? "", true);
@@ -488,7 +649,7 @@ internal sealed partial class TrayApp
                                 }
                                 if (known is null)
                                 {
-                                    var target = RatingMatchWindow.Choose(window, site, media, ratings, stop)
+                                    var target = RatingMatchWindow.Choose(window, site, media, ratings, stop, submitting: true)
                                         ?? throw new RatingMatchPendingException();
                                     Guard();
                                     RememberTarget(site, target);
@@ -519,11 +680,12 @@ internal sealed partial class TrayApp
                 }
                 await Task.WhenAll(PublishTraktAsync(), PublishMcpAsync());
                 var latest = store.FindDraft(key) ?? draft;
-                summary.Text = latest.FullyPublished() ? "所有目标平台均已评分。" :
-                    latest.ImdbCheck is { CanSubmit: false, HasMcpSession: true } ? "可以关闭窗口，IMDb 评分会在后台继续核对。" : "草稿已保存，可重试尚未完成的平台。";
+                if (!latest.FullyPublished())
+                    ShowSummary(latest.ImdbCheck is { CanSubmit: false, HasMcpSession: true }
+                        ? "可以关闭窗口，IMDb 评分会在后台继续核对。" : "草稿已保存，可重试尚未完成的平台。");
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-            catch (Exception error) { summary.Text = error.Message; }
+            catch (Exception error) { ShowSummary(error.Message, ui.Danger); }
             finally { busy = false; if (!stop.IsCancellationRequested) Refresh(); }
         }
 
@@ -543,6 +705,7 @@ internal sealed class RatingInboxList : ListBox
         this.ui = ui;
         this.openRating = openRating;
         this.check = check;
+        AutomationProperties.SetName(this, "待评分作品");
         Background = Brushes.Transparent;
         BorderThickness = new Thickness(0);
         Padding = new Thickness(0);
@@ -554,6 +717,17 @@ internal sealed class RatingInboxList : ListBox
         ScrollViewer.SetHorizontalScrollBarVisibility(this, ScrollBarVisibility.Disabled);
     }
 
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && SelectedItem is Draft draft && e.OriginalSource is ListBoxItem)
+        {
+            openRating(draft);
+            e.Handled = true;
+            return;
+        }
+        base.OnKeyDown(e);
+    }
+
     protected override DependencyObject GetContainerForItemOverride() =>
         new ListBoxItem { HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(0) };
 
@@ -561,12 +735,25 @@ internal sealed class RatingInboxList : ListBox
     {
         base.PrepareContainerForItemOverride(element, item);
         if (element is not ListBoxItem container || item is not Draft draft) return;
-        var card = new StackPanel();
-        card.Children.Add(ui.Label(draft.Media.Label, 17));
-        var status = ui.Label(Status(draft), muted: true);
-        card.Children.Add(status);
-        card.Children.Add(ui.Button("打开评分", (_, _) => openRating(draft)));
-        container.Content = ui.Card(card);
+        var row = new DockPanel();
+        var open = ui.Button(draft.Stars.HasValue ? "继续评分" : "评分", (_, _) => openRating(draft));
+        open.Margin = new Thickness(12, 0, 0, 0);
+        open.VerticalAlignment = VerticalAlignment.Center;
+        open.MinWidth = 86;
+        open.Foreground = ui.AccentText;
+        open.Background = ui.Tint;
+        open.BorderBrush = Brushes.Transparent;
+        AutomationProperties.SetName(open, $"为「{draft.Media.Label}」评分");
+        DockPanel.SetDock(open, Dock.Right);
+        row.Children.Add(open);
+        var title = ui.Label(draft.Media.Label, 17);
+        title.FontWeight = FontWeights.SemiBold;
+        var status = ui.Label(Status(draft), 13, muted: true);
+        row.Children.Add(new StackPanel { Children = { title, status } });
+        var card = ui.Card(row);
+        card.Padding = new Thickness(16, 10, 14, 10);
+        card.Margin = new Thickness(0, 4, 0, 4);
+        container.Content = card;
         if (check is not null)
         {
             var messages = new Dictionary<RatingSite, string>();

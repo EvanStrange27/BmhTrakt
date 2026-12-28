@@ -108,11 +108,14 @@ internal sealed partial class TrayApp : Application
             if (arguments.Data is AppNotificationActivatedEventArgs action) DispatchNotification(action);
             else Dispatcher.BeginInvoke(() => ShowPanel(false));
         };
-        var menu = new Forms.ContextMenuStrip();
-        menu.Items.Add("立即同步", null, async (_, _) => await SyncFromTrayAsync());
+        var menu = new Forms.ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
+        var sync = menu.Items.Add("立即同步", null, async (_, _) => await SyncFromTrayAsync());
+        menu.Items.Add("最近观看", null, (_, _) => ShowPanel(true, SettingsPage.Recent));
         menu.Items.Add("跨平台同步", null, (_, _) => ShowWatchWindow());
+        menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("待匹配条目", null, (_, _) => ShowMatches());
         menu.Items.Add("待评分", null, (_, _) => ShowInbox());
+        menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("检查连接与登录", null, (_, _) => ShowPanel(false));
         startup = new Forms.ToolStripMenuItem("开机启动") { Checked = StartsWithWindows() };
         startup.Click += (_, _) => ToggleStartup();
@@ -123,6 +126,12 @@ internal sealed partial class TrayApp : Application
         menu.Items.Add("关于", null, (_, _) => ShowAbout());
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("退出", null, async (_, _) => await QuitAsync());
+        menu.Opening += (_, _) =>
+        {
+            sync.Text = runner.IsBusy ? "同步进行中…" : runner.Live ? "立即同步" : "立即同步（仅预览）";
+            sync.Enabled = !runner.IsBusy;
+            Ui.StyleMenu(menu);
+        };
         tray.ContextMenuStrip = menu;
         // NotifyIcon raises MouseDoubleClick on the second press. Start after the user's release.
         bool doubleClickPending = false;
@@ -261,18 +270,19 @@ internal sealed partial class TrayApp : Application
                 return;
             case "account":
                 ShowPanel(true);
-                traktLoginButton?.BringIntoView();
-                traktLoginButton?.Focus();
+                var login = serviceRows["Trakt"].Login;
+                login.BringIntoView();
+                login.Focus();
                 return;
             case "watch":
                 ShowWatchWindow();
                 return;
             case "sync":
-                ShowPanel(true);
+                ShowPanel(true, SettingsPage.Recent);
                 scanStatus?.BringIntoView();
                 return;
             case "source":
-                ShowPanel(true);
+                ShowPanel(true, SettingsPage.Recent);
                 sourcePath?.BringIntoView();
                 sourcePath?.Focus();
                 return;
@@ -311,7 +321,7 @@ internal sealed partial class TrayApp : Application
         }
         catch (Exception ex)
         {
-            MessageBox.Show(ex.Message, "开机启动", MessageBoxButton.OK, MessageBoxImage.Warning);
+            new Ui().Inform("无法更改开机启动设置", ex.Message);
         }
     }
 
@@ -340,6 +350,7 @@ internal sealed partial class TrayApp : Application
         playback?.Dispose();
         exit.Cancel();
         tray.Visible = false;
+        tray.ContextMenuStrip?.Dispose();
         tray.Dispose();
         icon.Dispose();
         http.Dispose();

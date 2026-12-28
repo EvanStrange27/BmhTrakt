@@ -19,7 +19,7 @@ internal sealed record ServiceCheck(string Network, string Account, DateTimeOffs
 internal sealed partial class TrayApp
 {
     private static readonly string[] Sites = ["Trakt", "IMDb", "豆瓣"];
-    private readonly Dictionary<string, TextBlock> serviceLabels = new();
+    private readonly Dictionary<string, (TextBlock Label, Button Login)> serviceRows = new();
     private readonly SemaphoreSlim imdbMcpGate = new(1, 1);
     private readonly SemaphoreSlim doubanMcpGate = new(1, 1);
     private readonly HashSet<RatingSite> mcpSignIns = new();
@@ -27,183 +27,459 @@ internal sealed partial class TrayApp
     private SemaphoreSlim McpGate(RatingSite site) => site == RatingSite.Imdb ? imdbMcpGate : doubanMcpGate;
     private TextBlock? scanStatus;
     private TextBox? previewText;
-    private ComboBox? unmatched;
+    private ListBox? unmatched;
     private TextBox? sourcePath;
-    private Button? traktLoginButton;
     private bool checking;
     private bool authorizing;
 
-    private void ShowPanel(bool statusOnly)
+    private TabControl? pages;
+    private Action? refreshAccounts;
+    private Action? refreshMatches;
+    private event Action? SyncModeChanged;
+    private enum SettingsPage { Accounts, Recent, Matches }
+
+    private void ShowPanel(bool statusOnly, SettingsPage page = SettingsPage.Accounts)
     {
-        if (panel is not null)
-        {
-            panel.Activate();
-            if (!statusOnly) _ = CheckServicesAsync();
-            return;
-        }
+        panel ??= CreateSettingsWindow();
+        pages!.SelectedIndex = (int)page;
+        if (panel.WindowState == WindowState.Minimized) panel.WindowState = WindowState.Normal;
+        panel.Show();
+        panel.Activate();
+        if (!statusOnly) _ = CheckServicesAsync();
+    }
+
+    internal Window CreateSettingsWindow()
+    {
         var ui = new Ui();
-        var body = ui.Body();
-        body.Children.Add(ui.Label("同步与账号", 27));
-        var controls = new StackPanel();
-        var syncRow = ui.Row();
-        syncRow.Children.Add(ui.Button("立即同步", async (_, _) => await ScanAsync(true), primary: true));
-        syncRow.Children.Add(ui.Button("检查三个服务", async (_, _) => await CheckServicesAsync()));
-        controls.Children.Add(syncRow);
-        var liveToggle = new CheckBox { Content = "启用实际双向同步和评分通知", IsChecked = runner.Live,
-            Foreground = ui.Text, Margin = new Thickness(0, 6, 0, 5) };
-        liveToggle.Checked += (_, _) => { runner.Live = true; watch.ModeChanged(); WakeImdbChecks(); };
-        liveToggle.Unchecked += (_, _) => { runner.Live = false; watch.ModeChanged(); };
-        controls.Children.Add(liveToggle);
-        scanStatus = ui.Label(lastScanMessage ?? "默认使用预览模式。", muted: true);
-        controls.Children.Add(scanStatus);
-        controls.Children.Add(ui.Label("最近一次手动同步", muted: true));
+        var body = new DockPanel { Margin = new Thickness(24, 20, 24, 14) };
+        var header = new DockPanel { Margin = new Thickness(0, 0, 0, 16) };
+        var icon = ui.ServiceIcon("BmhTrakt", 34);
+        icon.Margin = new Thickness(0, 0, 10, 0);
+        header.Children.Add(icon);
+        header.Children.Add(ui.Label("爆米花同步", 22));
+        var live = new CheckBox
+        {
+            Content = "启用实际双向同步和评分通知", IsChecked = runner.Live,
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(10, 0, 0, 0), FontSize = 13,
+            ToolTip = "关闭时仅预览，不会写入观看记录或发布评分。"
+        };
+        live.SetResourceReference(FrameworkElement.StyleProperty, "Switch");
+        header.Children.Add(live);
+        DockPanel.SetDock(header, Dock.Top);
+        body.Children.Add(header);
+
+        var tabs = pages = new TabControl();
+        AutomationProperties.SetName(tabs, "同步与账号");
+        var window = ui.Window("爆米花同步 · 设置", 670, 698, body, scrollable: false);
+        void AddPage(string name, Panel page)
+        {
+            tabs.Items.Add(new TabItem { Header = name, Content = Ui.Scroll(page) });
+        }
+        AddPage("连接与登录", AccountSettings(ui));
+        AddPage("最近观看", RecentSettings(ui, live));
+        AddPage("待匹配条目", MatchSettings(ui, live));
+        tabs.SelectionChanged += (_, e) =>
+        {
+            if (e.OriginalSource == tabs && tabs.SelectedItem is TabItem active)
+                window.Title = $"爆米花同步 · {active.Header}";
+        };
+        tabs.SelectedIndex = 0;
+        body.Children.Add(tabs);
+
+        live.Click += (_, _) =>
+        {
+            runner.Live = live.IsChecked == true;
+            watch.ModeChanged();
+            SyncModeChanged?.Invoke();
+            if (runner.Live) WakeImdbChecks();
+        };
+        window.Closed += (_, _) =>
+        {
+            panel = null;
+            pages = null;
+            refreshAccounts = refreshMatches = null;
+            scanStatus = null;
+            previewText = null;
+            unmatched = null;
+            sourcePath = null;
+            serviceRows.Clear();
+        };
+        RefreshPreview();
+        return window;
+    }
+
+    // Put the elastic field first in the keyboard order, even when its actions are docked right.
+    private static Grid FieldRow(FrameworkElement field, params Button[] actions)
+    {
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new());
+        field.VerticalAlignment = VerticalAlignment.Center;
+        row.Children.Add(field);
+        foreach (var action in actions)
+        {
+            Grid.SetColumn(action, row.ColumnDefinitions.Count);
+            row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            action.Margin = new Thickness(8, 3, 0, 3);
+            action.VerticalAlignment = VerticalAlignment.Center;
+            row.Children.Add(action);
+        }
+        return row;
+    }
+
+    private static TextBlock Feedback(Ui ui)
+    {
+        var message = ui.Label("", 13, muted: true);
+        message.Margin = new Thickness(0);
+        var empty = new Trigger { Property = TextBlock.TextProperty, Value = "" };
+        empty.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Collapsed));
+        message.Style = new Style(typeof(TextBlock)) { Triggers = { empty } };
+        AutomationProperties.SetLiveSetting(message, AutomationLiveSetting.Polite);
+        return message;
+    }
+
+    private StackPanel AccountSettings(Ui ui)
+    {
+        var body = new StackPanel();
+        var check = ui.Button("检查所有连接", async (_, _) => await CheckServicesAsync());
+        var client = ui.Input(trakt.ClientId ?? "");
+        var result = Feedback(ui);
+        var save = ui.Button("保存", (_, _) =>
+        {
+            try
+            {
+                SaveClient(client.Text);
+                result.Foreground = ui.Success;
+                result.Text = "已保存 Client ID。";
+            }
+            catch (Exception error)
+            {
+                result.Foreground = ui.Danger;
+                result.Text = error.Message;
+                client.Focus();
+            }
+        });
+        AutomationProperties.SetName(save, "保存 Trakt Client ID");
+        client.TextChanged += (_, _) => result.Text = "";
+        var disconnect = ui.Button("断开授权", async (_, _) =>
+        {
+            if (authorizing || mcpSignIns.Count != 0 || !ui.Confirm(panel, "断开 Trakt 授权？",
+                "将停止当前跨平台任务。已保存的记录会留在本机，重新登录后可恢复预览。", "断开授权", destructive: true)) return;
+            authorizing = true;
+            refreshAccounts?.Invoke();
+            try
+            {
+                await watch.DetachAsync();
+                await runner.AccountOperationAsync(() => { trakt.Disconnect(); return Task.FromResult(true); }, exit.Token);
+            }
+            catch (OperationCanceledException) when (exit.IsCancellationRequested) { return; }
+            finally { authorizing = false; refreshAccounts?.Invoke(); }
+            await CheckServicesAsync();
+        });
+        disconnect.Foreground = ui.Danger;
+        foreach (string site in Sites)
+        {
+            var group = new StackPanel();
+            var info = new StackPanel();
+            info.Children.Add(ui.ServiceHeading(site));
+            var label = ui.Label("尚未检查", 13, muted: true);
+            AutomationProperties.SetLiveSetting(label, AutomationLiveSetting.Polite);
+            label.Margin = new Thickness(0, 0, 0, 4);
+            info.Children.Add(label);
+            var connect = ui.Button("登录 " + site, async (_, _) =>
+            {
+                if (site == "Trakt") await SignInAsync(client.Text);
+                else await CheckMcpServiceAsync(site == "IMDb" ? RatingSite.Imdb : RatingSite.Douban, true);
+            });
+            serviceRows.Add(site, (label, connect));
+            ShowService(site, store.GetJson<ServiceCheck>(ServiceKey(site)));
+            connect.MinWidth = 104;
+            group.Children.Add(site == "Trakt" ? FieldRow(info, disconnect, connect) : FieldRow(info, connect));
+            if (site == "Trakt")
+            {
+                var field = ui.Label("Trakt Client ID");
+                field.Margin = new Thickness(0, 12, 0, 0);
+                group.Children.Add(field);
+                AutomationProperties.SetName(client, field.Text);
+                group.Children.Add(FieldRow(client, save));
+                group.Children.Add(result);
+                var copy = ui.Button("", (_, _) =>
+                {
+                    try
+                    {
+                        Clipboard.SetText(TraktClient.RedirectUri);
+                        result.Foreground = ui.Success;
+                        result.Text = "已复制回调地址。";
+                    }
+                    catch (System.Runtime.InteropServices.ExternalException)
+                    {
+                        result.Foreground = ui.Danger;
+                        result.Text = "剪贴板正忙，请稍后重试。";
+                    }
+                });
+                copy.Content = ui.Symbol("\uE8C8", 15);
+                copy.ToolTip = "复制回调地址";
+                AutomationProperties.SetName(copy, "复制 Trakt 回调地址");
+                copy.Padding = new Thickness(7, 4, 7, 4);
+                var redirect = ui.Label("回调地址  " + TraktClient.RedirectUri, 13, muted: true);
+                var create = ui.Button("创建应用", (_, _) => TraktClient.OpenBrowser("https://developer.trakt.tv/docs/create-an-app"));
+                group.Children.Add(FieldRow(redirect, copy, create));
+            }
+            body.Children.Add(ui.Card(group));
+        }
+        check.HorizontalAlignment = HorizontalAlignment.Right;
+        check.Margin = new Thickness(0, 4, 0, 4);
+        body.Children.Add(check);
+        refreshAccounts = () =>
+        {
+            bool signingIn = authorizing || mcpSignIns.Count != 0;
+            check.IsEnabled = !signingIn && !checking;
+            check.Content = checking ? "正在检查…" : "检查所有连接";
+            save.IsEnabled = client.IsEnabled = !signingIn;
+            bool connected = trakt.IsAuthorized;
+            disconnect.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
+            var traktButton = serviceRows["Trakt"].Login;
+            traktButton.Content = connected ? "重新登录" : "登录 Trakt";
+            AutomationProperties.SetName(traktButton, connected ? "重新登录 Trakt" : "登录 Trakt");
+            traktButton.Background = connected ? ui.Surface : ui.Accent;
+            traktButton.BorderBrush = connected ? ui.Border : ui.Accent;
+            traktButton.Foreground = connected ? ui.Text : ui.OnAccent;
+            traktButton.FontWeight = connected ? FontWeights.Normal : FontWeights.SemiBold;
+            disconnect.IsEnabled = !signingIn && !checking;
+            foreach (var row in serviceRows.Values) row.Login.IsEnabled = !signingIn;
+        };
+        refreshAccounts();
+        return body;
+    }
+
+    private StackPanel RecentSettings(Ui ui, CheckBox live)
+    {
+        var page = new StackPanel();
+        var report = new StackPanel();
+        var scan = ui.Button("", primary: true);
+        void UpdateAction() => scan.Content = !scan.IsEnabled ? "正在检查…" : live.IsChecked == true ? "立即同步" : "立即预览";
+        UpdateAction();
+        live.Click += (_, _) => UpdateAction();
+        scanStatus = ui.Label(lastScanMessage ?? "爆米花 ↔ Trakt", muted: true);
+        AutomationProperties.SetLiveSetting(scanStatus, AutomationLiveSetting.Polite);
+        scan.Click += async (_, _) =>
+        {
+            scan.IsEnabled = false;
+            scan.Content = "正在检查…";
+            try { await ScanAsync(true); }
+            finally { scan.IsEnabled = true; UpdateAction(); }
+        };
+        report.Children.Add(FieldRow(scanStatus, scan));
+        report.Children.Add(ui.Label("最近一次手动同步", 16));
         previewText = ui.Input("", multi: true);
         AutomationProperties.SetName(previewText, "最近一次手动同步的逐条结果");
         previewText.IsReadOnly = true;
-        previewText.MaxHeight = 195;
-        previewText.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-        controls.Children.Add(previewText);
-        controls.Children.Add(ui.Label("待匹配条目", muted: true));
-        unmatched = new ComboBox { DisplayMemberPath = "Display", MinHeight = 32, Margin = new Thickness(0, 3, 0, 7) };
-        controls.Children.Add(unmatched);
-        var mapping = ui.Input();
-        mapping.ToolTip = "粘贴正确的 Trakt 电影、剧集或季条目链接，也可输入 Trakt 数字 ID。";
-        controls.Children.Add(mapping);
-        controls.Children.Add(ui.Button("保存条目映射", async (_, _) =>
-        {
-            if (unmatched.SelectedItem is not RecentItem item ||
-                !TryTraktMapping(mapping.Text, item.IsEpisode, out var id, out var season))
-            {
-                UpdateStatus("请选择待匹配条目，并填写对应类型的 Trakt 链接或数字 ID。缺少季号时可填季条目链接。");
-                return;
-            }
-            try
-            {
-                if (!await runner.SaveMappingAsync(item, id, season, exit.Token))
-                {
-                    UpdateStatus("这个链接未能匹配到当前条目。剧集可填写准确的季条目链接。");
-                    return;
-                }
-                mapping.Clear();
-                RefreshPendingMatches();
-                await ScanAsync(true);
-            }
-            catch (OperationCanceledException) when (exit.IsCancellationRequested) { }
-            catch (Exception error) { UpdateStatus($"暂时无法验证条目。{error.Message}"); }
-        }));
-        body.Children.Add(ui.Card(controls));
-        var settings = new StackPanel();
-        var scheduled = new CheckBox { Content = "启用定时同步", IsChecked = store.Get("scan_enabled") != "0", Foreground = ui.Text };
+        previewText.MaxHeight = 158;
+        previewText.Background = ui.Canvas;
+        report.Children.Add(previewText);
+        page.Children.Add(ui.Card(report));
+
+        var schedule = new StackPanel();
+        var scheduled = new CheckBox { Content = "启用定时同步", IsChecked = store.Get("scan_enabled") != "0" };
+        scheduled.SetResourceReference(FrameworkElement.StyleProperty, "Switch");
         scheduled.Click += (_, _) =>
         {
             store.Set("scan_enabled", scheduled.IsChecked == true ? "1" : "0");
             ResetScanTimer();
         };
-        settings.Children.Add(scheduled);
-        settings.Children.Add(ui.Label("自动检查间隔（分钟）", muted: true));
+        schedule.Children.Add(scheduled);
         var interval = ui.Input(scanMinutes.ToString(CultureInfo.InvariantCulture));
+        interval.Width = 104;
+        interval.Margin = new Thickness(0, 4, 0, 4);
         AutomationProperties.SetName(interval, "自动检查间隔（分钟）");
-        settings.Children.Add(interval);
-        var intervalStatus = ui.Label("", muted: true);
-        settings.Children.Add(ui.Button("保存检查间隔", (_, _) =>
+        var intervalStatus = Feedback(ui);
+        var time = new DockPanel();
+        DockPanel.SetDock(interval, Dock.Right);
+        time.Children.Add(interval);
+        var caption = ui.Label("自动检查间隔（分钟）", muted: true);
+        caption.VerticalAlignment = VerticalAlignment.Center;
+        time.Children.Add(caption);
+        var saveInterval = ui.Button("保存", (_, _) =>
         {
             if (!ScanSchedule.TryMinutes(interval.Text, out int value))
             {
-                intervalStatus.Text = "请输入有效的正整数分钟。";
+                intervalStatus.Foreground = ui.Danger;
+                intervalStatus.Text = "请输入大于 0 的整数。";
+                interval.Focus();
                 return;
             }
             store.Set(ScanSchedule.IntervalKey, value.ToString(CultureInfo.InvariantCulture));
             scanMinutes = value;
             interval.Text = value.ToString(CultureInfo.InvariantCulture);
             ResetScanTimer();
+            intervalStatus.Foreground = ui.Success;
             intervalStatus.Text = $"已保存检查间隔 {value} 分钟。";
-        }));
-        settings.Children.Add(intervalStatus);
-        settings.Children.Add(ui.Label("爆米花客户端路径（可选）", muted: true));
-        var exe = ui.Input(store.Get("bmh_exe") ?? "");
-        sourcePath = exe;
-        settings.Children.Add(exe);
-        settings.Children.Add(ui.Button("保存客户端路径", (_, _) =>
+        });
+        AutomationProperties.SetName(saveInterval, "保存检查间隔");
+        interval.TextChanged += (_, _) => intervalStatus.Text = "";
+        schedule.Children.Add(FieldRow(time, saveInterval));
+        schedule.Children.Add(intervalStatus);
+        page.Children.Add(ui.Card(schedule));
+
+        var source = new StackPanel();
+        source.Children.Add(ui.Label("爆米花客户端路径（可选）", 16));
+        var exe = sourcePath = ui.Input(store.Get("bmh_exe") ?? "");
+        AutomationProperties.SetName(exe, "爆米花客户端路径");
+        var feedback = Feedback(ui);
+        exe.TextChanged += (_, _) => feedback.Text = "";
+        var browse = ui.Button("浏览…", (_, _) =>
+        {
+            var picker = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "选择爆米花客户端", Filter = "爆米花客户端|BaoMiHua.exe", CheckFileExists = true
+            };
+            if (picker.ShowDialog(panel) == true) exe.Text = picker.FileName;
+        });
+        var savePath = ui.Button("保存", (_, _) =>
         {
             var path = exe.Text.Trim().Trim('"');
             if (path.Length > 0 && (!File.Exists(path) || !Path.GetFileName(path).Equals("BaoMiHua.exe", StringComparison.OrdinalIgnoreCase)))
             {
-                UpdateStatus("请选择本机的 BaoMiHua.exe。");
+                feedback.Foreground = ui.Danger;
+                feedback.Text = "请使用「浏览」选择本机的 BaoMiHua.exe。";
+                exe.Focus();
                 return;
             }
             store.Set("bmh_exe", path.Length == 0 ? null : path);
-            UpdateStatus("已保存客户端路径。");
-        }));
-        body.Children.Add(ui.Card(settings));
-        var sites = new StackPanel();
-        for (int i = 0; i < Sites.Length; i++)
-        {
-            int site = i;
-            var service = Sites[i];
-            sites.Children.Add(ui.ServiceHeading(service));
-            var label = ui.Label("尚未检查", muted: true);
-            serviceLabels.Add(service, label);
-            sites.Children.Add(label);
-            ShowService(service, store.GetJson<ServiceCheck>(ServiceKey(service)));
-            if (site == 0)
-            {
-                sites.Children.Add(ui.Label("Trakt Client ID", muted: true));
-                var client = ui.Input(trakt.ClientId ?? "");
-                sites.Children.Add(client);
-                sites.Children.Add(ui.Label("Trakt 应用的回调地址 " + TraktClient.RedirectUri, muted: true));
-                var row = ui.Row();
-                row.Children.Add(ui.Button("保存 Client ID", (_, _) => SafeSite(service, () => SaveClient(client.Text))));
-                traktLoginButton = ui.Button("登录 Trakt", async (_, _) => await SignInAsync(client.Text));
-                row.Children.Add(traktLoginButton);
-                row.Children.Add(ui.Button("断开授权", async (_, _) =>
-                {
-                    if (authorizing || mcpSignIns.Count != 0) return;
-                    authorizing = true;
-                    try
-                    {
-                        await watch.DetachAsync();
-                        await runner.AccountOperationAsync(() => { trakt.Disconnect(); return Task.FromResult(true); }, exit.Token);
-                    }
-                    finally { authorizing = false; }
-                    await CheckServicesAsync();
-                }));
-                row.Children.Add(ui.Button("创建应用", (_, _) => TraktClient.OpenBrowser("https://developer.trakt.tv/docs/create-an-app")));
-                sites.Children.Add(row);
-            }
-            else
-            {
-                var target = site == 1 ? RatingSite.Imdb : RatingSite.Douban;
-                sites.Children.Add(ui.Button("登录 " + service, async (_, _) => await CheckMcpServiceAsync(target, true)));
-            }
-        }
-        body.Children.Add(ui.Card(sites));
-        panel = ui.Window("爆米花同步 · 设置", 665, 800, body);
-        panel.Closed += (_, _) =>
-        {
-            panel = null;
-            scanStatus = null;
-            previewText = null;
-            unmatched = null;
-            sourcePath = null;
-            traktLoginButton = null;
-            serviceLabels.Clear();
-        };
-        RefreshPreview();
-        panel.Show();
-        panel.Activate();
-        if (!statusOnly) _ = CheckServicesAsync();
+            exe.Text = path;
+            feedback.Foreground = ui.Success;
+            feedback.Text = path.Length == 0 ? "已恢复自动查找。" : "已保存客户端路径。";
+        });
+        AutomationProperties.SetName(savePath, "保存客户端路径");
+        source.Children.Add(FieldRow(exe, browse, savePath));
+        source.Children.Add(feedback);
+        page.Children.Add(ui.Card(source));
+        return page;
     }
 
-    private void ShowAbout()
+    private StackPanel MatchSettings(Ui ui, CheckBox live)
+    {
+        var page = new StackPanel();
+        var form = new StackPanel();
+        var list = unmatched = new ListBox { DisplayMemberPath = nameof(RecentItem.Display), MaxHeight = 210 };
+        ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
+        AutomationProperties.SetName(list, "待匹配的最近观看条目");
+        form.Children.Add(ui.Label("选择作品", 17));
+        form.Children.Add(list);
+        var field = ui.Label("Trakt 作品链接或数字 ID");
+        field.Margin = new Thickness(0, 15, 0, 0);
+        form.Children.Add(field);
+        var mapping = ui.Input();
+        AutomationProperties.SetName(mapping, field.Text);
+        form.Children.Add(mapping);
+        var hint = ui.Label("", 13, muted: true);
+        form.Children.Add(hint);
+        var result = Feedback(ui);
+        var save = ui.Button("", primary: true);
+        void UpdateAction() => save.Content = !save.IsEnabled ? "正在核对…" :
+            live.IsChecked == true ? "保存匹配并同步" : "保存匹配并预览";
+        UpdateAction();
+        live.Click += (_, _) => UpdateAction();
+        form.Children.Add(FieldRow(result, save));
+        var empty = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 56, 0, 0) };
+        var check = ui.Symbol("\uE73E", 34);
+        check.HorizontalAlignment = HorizontalAlignment.Center;
+        check.Foreground = ui.Success;
+        check.Margin = new Thickness(0, 0, 0, 10);
+        empty.Children.Add(check);
+        empty.Children.Add(ui.Label("没有待匹配的条目", 17));
+        var recent = ui.Button("查看最近观看", (_, _) => pages!.SelectedIndex = (int)SettingsPage.Recent);
+        recent.Margin = new Thickness(0, 10, 0, 0);
+        empty.Children.Add(recent);
+        var card = ui.Card(form);
+        page.Children.Add(card);
+        page.Children.Add(empty);
+        string? selectedKey = null;
+        refreshMatches = () =>
+        {
+            bool pending = list.Items.Count > 0;
+            card.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
+            empty.Visibility = pending ? Visibility.Collapsed : Visibility.Visible;
+            var tab = (TabItem)pages!.Items[(int)SettingsPage.Matches];
+            tab.Header = pending ? $"待匹配条目  {list.Items.Count}" : "待匹配条目";
+            if (list.SelectedItem is not RecentItem item) return;
+            if (selectedKey != item.Key)
+            {
+                selectedKey = item.Key;
+                mapping.Clear();
+                result.Text = "";
+            }
+            hint.Text = item.IsEpisode ? "剧集缺少季号时，请粘贴对应季的 Trakt 链接。" : "请使用 Trakt 电影页面的链接或编号。";
+            list.ScrollIntoView(item);
+        };
+        list.SelectionChanged += (_, _) => refreshMatches?.Invoke();
+        mapping.TextChanged += (_, _) => result.Text = "";
+        save.Click += async (_, _) =>
+        {
+            result.Foreground = ui.Danger;
+            if (list.SelectedItem is not RecentItem item ||
+                !TryTraktMapping(mapping.Text, item.IsEpisode, out var id, out var season))
+            {
+                result.Text = "请选择作品，并填写对应类型的 Trakt 链接或数字 ID。";
+                mapping.Focus();
+                return;
+            }
+            try
+            {
+                bool liveAtStart = runner.Live;
+                save.IsEnabled = list.IsEnabled = mapping.IsEnabled = false;
+                UpdateAction();
+                if (!await runner.SaveMappingAsync(item, id, season, exit.Token))
+                {
+                    result.Text = "未能匹配到当前作品，请核对链接。";
+                    return;
+                }
+                mapping.Clear();
+                RefreshPendingMatches();
+                result.Foreground = ui.Success;
+                result.Text = $"已保存「{item.Display}」的匹配。";
+                if (liveAtStart == runner.Live) await ScanAsync(true);
+            }
+            catch (OperationCanceledException) when (exit.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                result.Foreground = ui.Danger;
+                result.Text = $"暂时无法验证条目。{error.Message}";
+            }
+            finally
+            {
+                save.IsEnabled = list.IsEnabled = mapping.IsEnabled = true;
+                UpdateAction();
+            }
+        };
+        return page;
+    }
+
+    private void ShowAbout() => CreateAboutWindow().Show();
+
+    internal static Window CreateAboutWindow()
     {
         var ui = new Ui();
         var body = ui.Body();
-        body.Children.Add(ui.Label("爆米花同步", 23));
-        body.Children.Add(ui.Label("通过「最近观看」同步进度与个人评分。"));
-        body.Children.Add(ui.Label("BmhTrakt uses Trakt but is not endorsed or certified by Trakt.", muted: true));
-        body.Children.Add(ui.Label("© 2026 EvanStrange27 · 原创部分保留所有权利。", muted: true));
-        body.Children.Add(ui.Button("项目主页与版本下载", (_, _) => TraktClient.OpenBrowser(UpdateRepository)));
-        ui.Window("关于爆米花同步", 465, 400, body).Show();
+        var logo = ui.ServiceIcon("BmhTrakt", 56);
+        logo.Margin = new Thickness(0, 0, 0, 10);
+        body.Children.Add(logo);
+        var name = ui.Label("爆米花同步", 23);
+        name.TextAlignment = TextAlignment.Center;
+        body.Children.Add(name);
+        var version = ui.Label($"BmhTrakt   ·   {RunningVersion}", muted: true);
+        version.TextAlignment = TextAlignment.Center;
+        body.Children.Add(version);
+        var project = ui.Button("项目主页与版本下载", (_, _) => TraktClient.OpenBrowser(UpdateRepository));
+        project.HorizontalAlignment = HorizontalAlignment.Center;
+        project.Margin = new Thickness(0, 10, 0, 18);
+        body.Children.Add(project);
+        var notice = ui.Label("BmhTrakt uses Trakt but is not endorsed or certified by Trakt.", 13, muted: true);
+        var copyright = ui.Label("© 2026 EvanStrange27 · 原创部分保留所有权利。", 13, muted: true);
+        notice.TextAlignment = copyright.TextAlignment = TextAlignment.Center;
+        body.Children.Add(notice);
+        body.Children.Add(copyright);
+        return ui.Window("关于爆米花同步", 465, 425, body);
     }
 
     private void RefreshPreview()
@@ -217,7 +493,7 @@ internal sealed partial class TrayApp
 
     private void ShowMatches(string? key = null)
     {
-        ShowPanel(true);
+        ShowPanel(true, SettingsPage.Matches);
         RefreshPendingMatches(key);
         unmatched?.BringIntoView();
         unmatched?.Focus();
@@ -230,6 +506,7 @@ internal sealed partial class TrayApp
         var items = runner.Mappings.Read().Select(match => match.Item).ToArray();
         unmatched.ItemsSource = items;
         unmatched.SelectedItem = items.FirstOrDefault(item => item.Key == key) ?? items.FirstOrDefault();
+        refreshMatches?.Invoke();
     }
 
     private static bool TryTraktMapping(string text, bool episode, out string id, out int? season)
@@ -252,28 +529,19 @@ internal sealed partial class TrayApp
         if (id.Length == 0 || !Regex.IsMatch(id, "^[A-Za-z0-9_-]+$"))
             throw new InvalidOperationException("请输入有效的 Trakt Client ID。");
         trakt.SetClientId(id);
-        UpdateStatus("已保存 Trakt Client ID。");
-    }
-
-    private void SafeSite(string site, Action action)
-    {
-        try { action(); }
-        catch (Exception error)
-        {
-            if (serviceLabels.TryGetValue(site, out var label)) label.Text = error.Message;
-        }
     }
 
     private async Task SignInAsync(string id)
     {
         if (authorizing || mcpSignIns.Count != 0) return;
         authorizing = true;
+        refreshAccounts?.Invoke();
         try
         {
             SaveClient(id);
             await watch.SignInAsync(RatingSite.Trakt, async () =>
             {
-                if (serviceLabels.TryGetValue("Trakt", out var label)) label.Text = "请在浏览器中完成授权。";
+                if (serviceRows.TryGetValue("Trakt", out var row)) row.Label.Text = "请在浏览器中完成授权。";
                 var account = await runner.AccountOperationAsync(() => trakt.AuthorizeAsync(exit.Token), exit.Token);
                 SaveService("Trakt", new("可达", "已授权 · " + account, DateTimeOffset.Now));
                 if (runner.Live && store.GetJson<SyncIncident>("notice_incident:trakt")?.Problem == SyncHealth.AuthorizationRequired)
@@ -282,19 +550,20 @@ internal sealed partial class TrayApp
         }
         catch (Exception error) when (!exit.IsCancellationRequested)
         {
-            if (serviceLabels.TryGetValue("Trakt", out var label))
-                label.Text = error is OperationCanceledException ? "授权超时，可重新打开登录。" :
+            if (serviceRows.TryGetValue("Trakt", out var row))
+                row.Label.Text = error is OperationCanceledException ? "授权超时，可重新打开登录。" :
                     TraktHttpHandler.ConnectionProblem(error) ?? error.Message;
         }
-        finally { authorizing = false; }
+        finally { authorizing = false; refreshAccounts?.Invoke(); }
     }
 
     private async Task CheckServicesAsync()
     {
         if (checking || authorizing) return;
         checking = true;
+        refreshAccounts?.Invoke();
         try { await Task.WhenAll(Enumerable.Range(0, Sites.Length).Select(CheckServiceAsync)); }
-        finally { checking = false; }
+        finally { checking = false; refreshAccounts?.Invoke(); }
     }
 
     private async Task CheckServiceAsync(int site)
@@ -348,18 +617,17 @@ internal sealed partial class TrayApp
     private async Task CheckMcpServiceAsync(RatingSite site, bool interactive)
     {
         if (mcpSignIns.Contains(site) || interactive && (authorizing || mcpSignIns.Count != 0)) return;
-        if (interactive) mcpSignIns.Add(site);
+        if (interactive) { mcpSignIns.Add(site); refreshAccounts?.Invoke(); }
         var gate = McpGate(site);
-        if (serviceLabels.TryGetValue(site.Name(), out var label))
-            label.Text = interactive ? "正在打开独立浏览器登录…" : "正在检查 MCP 账号…";
+        if (serviceRows.TryGetValue(site.Name(), out var row))
+            row.Label.Text = interactive ? "正在打开登录窗口…" : "正在检查账号…";
         async Task LoginAsync()
         {
             await gate.WaitAsync(exit.Token);
             try
             {
-                bool imported = await McpProcess.SignInAsync(site, () => MessageBox.Show(
-                    "在独立的 Edge 窗口登录 IMDb。登录成功后返回此处导入会话。",
-                    "IMDb 登录", MessageBoxButton.OKCancel, MessageBoxImage.Information) == MessageBoxResult.OK, exit.Token);
+                bool imported = await McpProcess.SignInAsync(site, () => new Ui().Confirm(panel, "导入 IMDb 登录会话？",
+                    "请先在独立的 Edge 窗口登录 IMDb，然后回到这里导入会话。", "导入会话"), exit.Token);
                 if (imported && site == RatingSite.Imdb) WakeImdbChecks();
             }
             finally { gate.Release(); }
@@ -383,7 +651,7 @@ internal sealed partial class TrayApp
         catch (OperationCanceledException) when (exit.IsCancellationRequested) { }
         finally
         {
-            if (interactive) mcpSignIns.Remove(site);
+            if (interactive) { mcpSignIns.Remove(site); refreshAccounts?.Invoke(); }
         }
     }
 
@@ -397,10 +665,15 @@ internal sealed partial class TrayApp
 
     private void ShowService(string site, ServiceCheck? state)
     {
-        if (state is not null && serviceLabels.TryGetValue(site, out var label))
+        if (state is null || !serviceRows.TryGetValue(site, out var row)) return;
+        var checkedAt = state.Checked == default ? "" : $"  ·  {state.Checked.ToLocalTime():MM-dd HH:mm}";
+        bool loggedIn = state.Account == site + " 已登录" || state.Account == site + "已登录";
+        if (site != "Trakt")
         {
-            var checkedAt = state.Checked == default ? "" : $" · {state.Checked.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.CurrentCulture)}";
-            label.Text = $"{state.Network} · {state.Account}{checkedAt}";
+            row.Login.Content = loggedIn ? "重新登录" : "登录 " + site;
+            AutomationProperties.SetName(row.Login, (loggedIn ? "重新登录 " : "登录 ") + site);
         }
+        string network = state.Network == "可达" ? "连接正常" : state.Network;
+        row.Label.Text = $"{(loggedIn ? "已登录" : state.Account)}  ·  {network}{checkedAt}";
     }
 }

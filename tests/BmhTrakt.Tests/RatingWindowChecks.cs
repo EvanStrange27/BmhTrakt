@@ -2,7 +2,9 @@ using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using BmhTrakt;
@@ -24,6 +26,7 @@ internal static class RatingWindowChecks
                 try
                 {
                     AgentChecks.CheckCommands(app, store, check);
+                    SettingsWindowChecks.Run(app, store, check);
                     WatchUiChecks.CheckWindow(check);
                     foreach (var kind in new[] { Kind.Movie, Kind.Episode, Kind.Season })
                     {
@@ -38,10 +41,22 @@ internal static class RatingWindowChecks
                         var submit = buttons.Single(b => Equals(b.Content, "提交评分"));
                         check(stars.Length == 10 && !submit.IsEnabled && buttons.Length == 12,
                             $"{kind} has one ten-star picker, a shared submit, and a save-draft action");
+                        var picker = (UniformGrid)stars[0].Parent;
+                        picker.Measure(new Size(310, 100));
+                        picker.Arrange(new Rect(0, 0, 310, picker.DesiredSize.Height));
+                        check(stars.Count(s => s.IsTabStop) == 1 && stars.All(s => s.ActualWidth >= 28 &&
+                            s.TranslatePoint(new Point(), picker).Y == stars[0].TranslatePoint(new Point(), picker).Y),
+                            $"{kind} keeps all ten stars on one line with a single tab stop at narrow widths");
+                        stars[5].RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, Environment.TickCount)
+                            { RoutedEvent = Mouse.MouseEnterEvent });
+                        check(stars.Count(s => Equals(s.Content, "★")) == 6 && !submit.IsEnabled,
+                            $"{kind} previews a hovered score without accepting it");
                         var comment = elements.OfType<TextBox>().SingleOrDefault();
                         check((comment is null) == (kind == Kind.Episode), $"{kind} only offers the applicable Douban comment");
                         if (comment is not null) comment.Text = "这一季的结尾很好。";
                         stars[8].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        check(stars[8].IsTabStop && AutomationProperties.GetItemStatus(stars[8]) == "已选中" &&
+                            stars.Count(s => Equals(s.Content, "★")) == 9, $"{kind} exposes the active score to keyboard and assistive tools");
                         var texts = elements.OfType<TextBlock>().Select(x => x.Text).ToArray();
                         check(submit.IsEnabled && texts.Contains("9/10  ·  待提交") &&
                             texts.Contains("5/5  ·  待提交") == (kind != Kind.Episode), $"{kind} previews the actual scores");
@@ -190,6 +205,14 @@ internal static class RatingWindowChecks
             check(texts.Contains(movie.Media.Label) && texts.Contains(episode.Media.Label) &&
                 texts.Contains(unrated.Media.Label) && !texts.Contains(season.Media.Label),
                 "the inbox keeps partial and unrated drafts and excludes a completed season");
+            var search = Children(inbox).OfType<TextBox>().Single();
+            search.Text = "单集";
+            check(Labels(list).SequenceEqual([episode.Media.Label]), "the rating search filters by title in place");
+            search.Text = "未命中";
+            check(list.Items.Count == 0 && list.Visibility == Visibility.Collapsed,
+                "a search with no results hides only the visible queue");
+            search.Clear();
+            check(Labels(list).SequenceEqual(texts), "clearing the search restores pending items in watch order");
             store.ConfirmWebRating(movie, RatingSite.Imdb, RatingSites.ImdbTitle(movie.Media.Imdb)!, null, 8);
             inbox.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
             texts = Labels(list);
@@ -234,8 +257,7 @@ internal static class RatingWindowChecks
             backlog.ItemContainerGenerator.ContainerFromIndex(history.Length - 1) is null && lookups is > 0 and < 100,
             "a full history backlog realizes only nearby cards");
         var first = (ListBoxItem)backlog.ItemContainerGenerator.ContainerFromIndex(0);
-        var card = (StackPanel)((Border)first.Content).Child;
-        card.Children.OfType<Button>().Single().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Children((Border)first.Content).OfType<Button>().Single().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         check(opened?.Media.Key == history[^1].Key, "a realized card opens the correct newest rating");
         large.Close();
         check(lookupToken.IsCancellationRequested, "closing the inbox cancels outstanding personal rating requests");
