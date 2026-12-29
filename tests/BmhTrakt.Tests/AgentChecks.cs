@@ -42,6 +42,21 @@ internal static class AgentChecks
             Run("schedule_set", new { minutes = -1 }).Code == "invalid_arguments",
             "the agent applies validated schedule settings in the running app");
         check(Run("update_check").Code == "not_installed", "a development copy cannot install updates");
+        var card = new RecentItem("示例电影", 2025, null, null, 42);
+        var matches = new PendingMatches(store);
+        matches.Observe([card], [card]);
+        var key = card.Key;
+        check(Run("matches_delete").Code == "invalid_arguments" &&
+            Run("matches_delete", new { key }).Ok && Run("matches_delete", new { key }).Code == "not_found" &&
+            Run("matches_candidates", new { key }).Code == "not_found" &&
+            Run("matches_set", new { key, trakt = "1" }).Code == "not_found" &&
+            Run("matches_list").Data!.Value.Number("total") == 0 &&
+            Run("status").Data!.Value.Prop("pending").Number("matches") == 0 &&
+            Run("matches_list", new { deleted = true }).Data!.Value.Prop("items")[0].Text("key") == key &&
+            Run("matches_restore", new { key }).Ok && Run("matches_candidates", new { key, show = 42 }).Code == "invalid_selection" &&
+            Run("matches_candidates", new { key, show = 42, query = "other" }).Code == "invalid_arguments" &&
+            matches.Read().Single().Item == card && store.Queue().Count == 0, "agent delete and restore change only the local pending list");
+        matches.Observe([card], []);
         var cross = Run("watch_status");
         check(cross.Ok && !cross.Data!.Value.GetProperty("automatic").GetBoolean() &&
             !cross.Data.Value.GetProperty("busy").GetBoolean() &&
@@ -51,6 +66,9 @@ internal static class AgentChecks
         check(Call("watch_scan", new { resolve = false }).Validate() is null &&
             !cross.Data!.Value.GetProperty("canRestore").GetBoolean() &&
             Run("watch_restore").Code == "no_preview" &&
+            Run("watch_dismiss", new { key }).Code == "no_preview" && Run("watch_list", new { filter = "deleted" }).Ok &&
+            Run("watch_suggestions", new { key, target = "trakt" }).Code == "no_preview" &&
+            Run("watch_suggestions", new { key, target = "douban", show = 1 }).Code == "invalid_arguments" &&
             Run("watch_restore", new { owner = "untrusted" }).Code == "invalid_arguments" &&
             Call("watch_list", new { filter = "review" }).Validate() is null &&
             Run("watch_episodes").Code == "no_preview" &&
@@ -179,6 +197,8 @@ internal static class AgentChecks
             }, stop);
             var tools = await mcp.Client.ListToolsAsync(cancellationToken: stop);
             check(tools.Count == Command.All.Length && tools.Any(t => t.Name == "bmhtrakt_status") &&
+                tools.Any(t => t.Name == "bmhtrakt_matches_delete" && t.ProtocolTool.Annotations?.DestructiveHint == true) &&
+                tools.Any(t => t.Name == "bmhtrakt_matches_candidates" && t.ProtocolTool.Annotations?.ReadOnlyHint == true) &&
                 tools.Any(t => t.Name == "bmhtrakt_update_install"), "stdio MCP exposes the same operations as the CLI");
             var rejected = await mcp.Client.CallToolAsync("bmhtrakt_update_apply", new Dictionary<string, object?>(), cancellationToken: stop);
             check(rejected.IsError == true && rejected.StructuredContent?.GetProperty("code").GetString() == "invalid_arguments",

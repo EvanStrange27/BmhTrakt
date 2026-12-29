@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -47,6 +48,7 @@ internal static class SettingsWindowChecks
 
     public static void Run(TrayApp app, LocalStore store, Action<bool, string> check)
     {
+        CheckPicker(check);
         foreach (bool dark in new[] { false, true })
         {
             var ui = new Ui(dark, false);
@@ -96,20 +98,76 @@ internal static class SettingsWindowChecks
         check(store.Get(ScanSchedule.IntervalKey) == previous &&
             Find<TextBlock>(window).Any(text => text.Text.Contains("大于 0")), "invalid intervals remain local and show an inline error");
         Select(2);
-        var list = Find<ListBox>(window).Single();
+        var list = Find<ListBox>(window).Single(b => AutomationProperties.GetName(b) == "待匹配的最近观看条目");
         var link = Find<TextBox>(window).Single(input => AutomationProperties.GetName(input).StartsWith("Trakt 作品链接"));
         link.Text = "123";
         list.SelectedIndex = 1;
         check(list.Items.Count == 2 && link.Text.Length == 0 &&
             Find<TextBlock>(window).Any(text => text.Text.Contains("季号")), "a different title never inherits the previous mapping");
+        check(Find<Button>(window).Any(b => Equals(b.Content, "删除")) &&
+            Find<ListBox>(window).Any(b => AutomationProperties.GetName(b) == "Trakt 匹配候选") &&
+            Find<TextBox>(window).Single(b => AutomationProperties.GetName(b) == "搜索 Trakt 片名").Text == "剧集",
+            "recent selection provides title search and a local delete action");
         Ui.ScaleForText(window, 2.25);
         check(window.Width <= SystemParameters.WorkArea.Width && content.LayoutTransform is ScaleTransform { ScaleX: 2.25 },
             "large system text keeps the settings window inside the work area");
         window.Close();
+        pending.SetDeleted(items[1].Key, true);
+        var deleted = app.CreateSettingsWindow();
+        void Click(string label) => Find<Button>(deleted).Single(b => Equals(b.Content, label))
+            .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Click("已删除  1");
+        check(Find<ListBox>(deleted).Single().SelectedItem is RecentItem { IsEpisode: true },
+            "the deleted list has no active candidate search");
+        Click("恢复");
+        check(pending.Read().Length == 2 && Find<TextBox>(deleted).Any(input =>
+            AutomationProperties.GetName(input) == "搜索 Trakt 片名" && input.Text == "剧集"),
+            "restoring the last deleted card reopens its candidate picker");
+        deleted.Close();
         pending.Observe(items, []);
         var empty = app.CreateSettingsWindow();
         Find<Button>(empty).Single(b => Equals(b.Content, "查看最近观看")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         check(Find<TabControl>(empty).Single().SelectedIndex == 1, "the empty matching list leads back to the recent report");
         empty.Close();
+    }
+
+    private static void CheckPicker(Action<bool, string> check)
+    {
+        var ui = new Ui();
+        var target = ui.Input();
+        var late = new TaskCompletionSource<MatchChoice[]>();
+        var first = new MatchChoice("https://trakt.tv/shows/11", "Example", "选择季度", 11);
+        var second = first with { ShowId = null, Target = first.Target + "/seasons/2" };
+        CancellationToken original = default;
+        int queries = 0;
+        var picker = new MatchPicker(ui, RatingSite.Trakt, target, "Example", (_, stop) =>
+        {
+            if (++queries == 1) { original = stop; return late.Task; }
+            if (queries == 2) return Task.FromResult(new[] { first });
+            if (queries == 3) return Task.FromResult(Array.Empty<MatchChoice>());
+            throw new IOException();
+        }, (_, _) => Task.FromResult(new[] { second }));
+        var list = Find<ListBox>(picker).Single();
+        WatchUiChecks.WaitOnUi(async () =>
+        {
+            var earlier = picker.SearchAsync();
+            await picker.SearchAsync();
+            late.SetResult([second]);
+            await earlier;
+            check(original.IsCancellationRequested && Equals(((ListBoxItem)list.Items[0]).Tag, first),
+                "a late answer never overwrites a newer candidate list");
+            list.SelectedIndex = 0;
+            check(target.Text == "" && Equals(((ListBoxItem)list.Items[0]).Tag, second),
+                "a series opens its directory and does not fill a whole-series link");
+            list.SelectedIndex = 0;
+            check(target.Text == second.Target, "a season supplies an explicit mapping");
+            await picker.SearchAsync();
+            check(target.Text == "" && list.Items.Count == 0 && Find<TextBlock>(picker).Any(t => t.Text.Contains("没有找到")),
+                "a new search removes stale selection and offers manual input on no results");
+            target.Text = "123";
+            await picker.SearchAsync();
+            check(target.Text == "123" && target.IsEnabled && Find<TextBlock>(picker).Any(t => t.Text.Contains("可重试")),
+                "unavailable search leaves a typed mapping untouched");
+        });
     }
 }

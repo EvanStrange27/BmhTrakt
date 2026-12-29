@@ -14,7 +14,7 @@ internal sealed record RecentItem(string Title, int? Year, int? Season, int? Epi
     public bool IsEpisode => Episode.HasValue;
     public string Display => Episode is int episode
         ? Season is int season ? $"{Title} · 第 {season} 季第 {episode} 集" : $"{Title} · 第 {episode} 集"
-        : Title;
+        : Year.HasValue ? $"{Title}（{Year}）" : Title;
     public string TitleKey => (IsEpisode ? "show:" : "movie:") + Normalize(Title) + (Year is int year ? ":" + year : "");
     public string Key => IsEpisode ? $"{TitleKey}:{Season}:{Episode}" : TitleKey;
 

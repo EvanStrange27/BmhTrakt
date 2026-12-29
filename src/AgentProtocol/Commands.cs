@@ -32,6 +32,8 @@ internal sealed record Argument(string Name, string Description, bool Required =
 internal sealed record Command(string Name, string Description, bool ReadOnly, bool Network, params Argument[] Arguments)
 {
     private static readonly Argument Key = new("key", "待评分或待匹配列表返回的完整 key");
+    private static readonly Argument Query = new("query", "改用此片名搜索", false);
+    private static readonly Argument Show = new("show", "选择 Trakt 剧集候选的 showId，列出可选季度", false, "integer", Minimum: 1);
     private static readonly Argument Limit = new("limit", "每页条数，默认 20", false, "integer", Minimum: 1, Maximum: 100);
     private static readonly Argument Offset = new("offset", "跳过条数，默认 0", false, "integer");
     private static readonly Argument Version = new("version", "目标稳定版 X.Y.Z，取自 update check");
@@ -60,16 +62,23 @@ internal sealed record Command(string Name, string Description, bool ReadOnly, b
         new("watch_list", "分页查看本地三端预览，可能包含片名和评分", true, false, Limit, Offset,
             new Argument("source", "只看该平台已看的条目及其展开的单集", false, Choices: ["all", "douban", "trakt", "imdb"]),
             new Argument("kind", "作品类型", false, Choices: ["all", "movie", "episode", "season", "unknown"]),
-            new Argument("filter", "筛选条件", false, Choices: ["all", "pending", "review", "match", "failed", "deferred", "excluded", "done"])),
+            new Argument("filter", "筛选条件", false, Choices: ["all", "pending", "review", "match", "failed", "deferred", "excluded", "deleted", "done"])),
         new("watch_plan", "从本地预览生成单平台操作计划和摘要，不访问网站", true, false, Target, Scope, Row),
         new("watch_apply", "按已核对的计划实际提交已看和缺失评分。仅限用户明确授权，review 需要确认匹配。通过 watch status 检查结果",
             false, true, Target, Scope, Row, Plan, new Argument("mode", "必须处于实际同步模式", Choices: ["live"])),
         new("watch_candidates", "从本地预览列出有独立证据的季度匹配候选和计划，仅供核对。计划涵盖所有分页", true, false, Row, Limit, Offset),
+        new("watch_suggestions", "为待匹配行提供指定平台的参考候选，优先使用本地预览，可联网搜索。仅用于人工校对，不能直接确认计划", true, true, Key, Target, Query, Show, Limit, Offset),
+        new("watch_dismiss", "按完整 key 从跨平台待匹配列表删除或恢复一行，保留已有待同步操作和平台记录", false, false, Key,
+            new Argument("restore", "恢复已删除的待匹配行", false, "boolean")),
         new("watch_confirm", "仅在用户授权且已经核对候选后保存该计划的季度匹配，不向平台写入", false, false, Row, Plan),
         new("watch_login", "仅在用户要求时打开指定平台的登录窗口，由用户完成登录", false, true, Target),
         new("ratings_list", "列出近七天待评分项目及各平台已确认的个人评分，按最近观看排序", true, false, Limit, Offset),
         new("ratings_check", "查询指定项目的个人评分，在本地标记已评平台，不向平台提交评分", false, true, Key),
-        new("matches_list", "列出尚未匹配到 Trakt 的条目", true, false, Limit, Offset),
+        new("matches_list", "列出尚未匹配到 Trakt 的条目", true, false, Limit, Offset,
+            new Argument("deleted", "仅列出已删除的待匹配条目", false, "boolean")),
+        new("matches_candidates", "按完整 key 查询 Trakt 作品或季度候选，不保存匹配或发起同步", true, true, Key, Query, Show, Limit, Offset),
+        new("matches_delete", "仅从本机待匹配列表删除指定条目，不删除观看记录", false, false, Key),
+        new("matches_restore", "将已删除的条目恢复到本机待匹配列表", false, false, Key),
         new("matches_set", "验证并保存指定待匹配条目的 Trakt 映射，不发起同步", false, true, Key,
             new Argument("trakt", "Trakt 数字 ID 或电影、剧集、季的官方链接")),
         new("open", "打开指定应用窗口。rating 需要待评分条目的 key", false, true,
@@ -114,6 +123,8 @@ internal sealed record Request(string Command, Dictionary<string, JsonElement> A
             if (Arguments.TryGetValue(arg.Name, out var value) ? !arg.Accepts(value) : arg.Required)
                 return $"参数 {arg.Name} 无效或缺失。用法 {spec.Usage}";
         if (Command == "schedule_set" && Arguments.Count == 0) return "请指定 enabled 或 minutes。";
+        if (Arguments.ContainsKey("show") && (Arguments.ContainsKey("query") || Text("target") is not (null or "trakt")))
+            return "show 仅用于选择 Trakt 剧集，不能同时指定 query。";
         if (Command == "open" && (Text("view") == "rating") != Arguments.ContainsKey("key"))
             return "仅打开单个评分窗口时需要 key。";
         return null;

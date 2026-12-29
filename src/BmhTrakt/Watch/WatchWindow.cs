@@ -21,10 +21,11 @@ internal sealed record WatchLine(WatchRow Row)
     public string Imdb => Mark(Row.Imdb, Row.ImdbRating, Row.ImdbId);
     public string State => Row.Excluded ? "已排除" : Row.Failed ? "同步失败" : Row.Deferred ? "待重试" :
         Row.Review ? "需确认" : Row.Pending ? (Row.NeedsMatch ? "部分待同步" : "待同步") : Row.NeedsMatch ? "待匹配" :
-        Row.Group ? (Row.Media is null ? "已选季度" : "查看单集") : "已同步";
+        Row.MatchDeleted ? "已删除待匹配" : Row.Group ? (Row.Media is null ? "已选季度" : "查看单集") : "已同步";
     public string Info => string.Join("\n", new[] { Title, Row.Detail }.Where(s => s.Length > 0));
-    private static string Mark(bool watched, int? rating, string? id) =>
-        watched ? (rating.HasValue ? $"✓  {rating} 星" : "✓  已看") : id is null ? "待匹配" : "未标记";
+    private string Mark(bool watched, int? rating, string? id) =>
+        watched ? (rating.HasValue ? $"✓  {rating} 星" : "✓  已看") : id is not null ? "未标记" :
+            Row.MatchDeleted ? "—" : "待匹配";
 }
 
 internal sealed partial class WatchWindow : Window
@@ -43,7 +44,7 @@ internal sealed partial class WatchWindow : Window
     private readonly StackPanel toolbar, emptyActions;
     private readonly TextBlock message, empty, emptyIcon, emptyNote, detail, footer, signingIn;
     private readonly ProgressBar progress;
-    private readonly Button scan, apply, pause, match, exclude, options, retry, selected, episodes, restore, reset, connect;
+    private readonly Button scan, apply, pause, match, deleteMatch, exclude, options, retry, selected, episodes, restore, reset, connect;
     private readonly ComboBox type;
     private WatchView? displayed;
     private bool resetting;
@@ -141,7 +142,7 @@ internal sealed partial class WatchWindow : Window
         filters.Children.Add(type);
         var buttons = new WrapPanel();
         foreach (var (key, label) in new[] { ("all", "全部"), ("pending", "待同步"), ("review", "需确认"), ("match", "待匹配"),
-            ("failed", "失败"), ("deferred", "待重试"), ("excluded", "排除"), ("done", "已同步") })
+            ("failed", "失败"), ("deferred", "待重试"), ("excluded", "排除"), ("deleted", "已删除"), ("done", "已同步") })
         {
             var b = ui.Button(label, (_, _) => { filter = key; Filter(); });
             b.Margin = new Thickness(0, 1, 3, 1);
@@ -150,6 +151,7 @@ internal sealed partial class WatchWindow : Window
             buttons.Children.Add(b);
         }
         tabs["pending"].Button.ToolTip = "还有操作未完成，包括需确认、失败和待重试的记录。";
+        tabs["deleted"].Button.ToolTip = "从待匹配列表删除的条目，可选中后恢复。";
         tabs["failed"].Button.ToolTip = "已尝试同步，但核对、写入或回读时出错。选中作品查看原因。";
         tabs["deferred"].Button.ToolTip = "目标平台暂停访问后暂未执行的任务。恢复后可点「继续未完成」。";
         filters.Children.Add(buttons);
@@ -167,7 +169,7 @@ internal sealed partial class WatchWindow : Window
             Content = detail, MaxHeight = 48, VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         });
         edits = new DockPanel { Margin = new Thickness(0, 0, -8, 2) };
-        var selection = ui.Row();
+        var selection = new WrapPanel { Margin = new Thickness(0, 4, 0, 4) };
         var tools = ui.Row();
         tools.HorizontalAlignment = HorizontalAlignment.Right;
         DockPanel.SetDock(tools, Dock.Right);
@@ -176,6 +178,7 @@ internal sealed partial class WatchWindow : Window
         selected = ui.Button("同步选中", (_, _) => Review(sync.View?.IncludeEpisodes(Selection()) ?? []));
         selected.ToolTip = apply.ToolTip = "使用本地预览，只访问确认写入的目标平台。若来源有变化，请先扫描全部记录。";
         match = ui.Button("校对匹配", (_, _) => MatchSelection());
+        deleteMatch = ui.Button("删除待匹配", (_, _) => ToggleDeleted());
         exclude = ui.Button("排除", (_, _) =>
         {
             var rows = Selection();
@@ -190,6 +193,7 @@ internal sealed partial class WatchWindow : Window
         selection.Children.Add(selected);
         selection.Children.Add(match);
         selection.Children.Add(exclude);
+        selection.Children.Add(deleteMatch);
         tools.Children.Add(retry);
         episodes = ui.Button("核对单集", (_, _) => sync.Start(episodesOnly: true));
         episodes.ToolTip = "使用已有预览，只查 IMDb 单集目录，不重读三端历史。";
@@ -435,6 +439,7 @@ internal sealed partial class WatchWindow : Window
         var scoped = (view?.Rows ?? []).Where(row => WatchController.InScope(row, sourceFilter, kindFilter) &&
             (term.Length == 0 || SearchMatches(view!.Snapshot, row, term))).ToArray();
         tabs["review"].Button.Visibility = view?.Rows.Any(r => r.Review) == true ? Visibility.Visible : Visibility.Collapsed;
+        tabs["deleted"].Button.Visibility = view?.Rows.Any(r => r.MatchDeleted) == true ? Visibility.Visible : Visibility.Collapsed;
         tabs["deferred"].Button.Visibility = view?.Rows.Any(r => r.Deferred && !r.Excluded) == true ? Visibility.Visible : Visibility.Collapsed;
         if (tabs[filter].Button.Visibility == Visibility.Collapsed) filter = "all";
         foreach (var (id, tab) in tabs)
@@ -479,6 +484,19 @@ internal sealed partial class WatchWindow : Window
 
     private WatchRow[] Selection() => table.SelectedItems.Cast<WatchLine>().Select(line => line.Row).ToArray();
 
+    private void ToggleDeleted()
+    {
+        if (!deleteMatch.IsEnabled || sync.Busy || sync.View is not { } view) return;
+        var rows = Selection();
+        if (rows.Length == 0) return;
+        bool delete = !rows.All(r => r.MatchDeleted);
+        var name = rows.Length == 1 ? $"「{rows[0].Title}」" : $"选中的 {rows.Length} 条记录";
+        if (delete && !ui.Confirm(this, "从待匹配列表删除？",
+            $"{name}将移到「已删除」。其他平台的待同步操作会保留，各平台的观看记录和评分不受影响。",
+            "删除", destructive: true)) return;
+        sync.SetMatchDeleted(view, rows, delete);
+    }
+
     private void SelectionChanged()
     {
         var rows = Selection();
@@ -487,6 +505,12 @@ internal sealed partial class WatchWindow : Window
         var added = expanded.Length - rows.Length;
         exclude.Content = rows.Length > 0 && rows.All(r => r.Excluded) ? "恢复" : "排除";
         exclude.IsEnabled = allowed;
+        bool restoreMatch = rows.Length > 0 && rows.All(r => r.MatchDeleted);
+        bool canDelete = rows.Length > 0 && rows.All(r => WatchController.Matches(r, "match"));
+        deleteMatch.Visibility = canDelete || restoreMatch || filter is "match" or "deleted" ? Visibility.Visible : Visibility.Collapsed;
+        deleteMatch.IsEnabled = allowed && (restoreMatch || canDelete);
+        deleteMatch.Content = restoreMatch || filter == "deleted" ? "恢复待匹配" : "删除待匹配";
+        deleteMatch.Foreground = restoreMatch || filter == "deleted" ? ui.Text : ui.Danger;
         selected.IsEnabled = allowed && sync.Live && expanded.Any(row => row.Pending);
         match.IsEnabled = allowed && rows.Length == 1;
         detail.Visibility = visible.Length == 0 ? Visibility.Collapsed : Visibility.Visible;

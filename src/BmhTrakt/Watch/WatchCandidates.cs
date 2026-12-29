@@ -32,7 +32,7 @@ internal static class WatchCandidates
             .SelectMany(pair => new[] { data.Trakt[pair.Key].ShowImdb, pair.Value.Series }).ToHashSet();
 
         WatchRow? Available(string key) => !catalog.IgnoredDrafts.Contains(key) && !journal.Excluded.Contains(key) &&
-            byKey[key].Count() == 1 && !byKey[key].First().Excluded ? byKey[key].First() : null;
+            byKey[key].Count() == 1 && byKey[key].First() is { Excluded: false, MatchDeleted: false } row ? row : null;
 
         bool Watched(Media ep, Media season, string series) =>
             ep.Kind == Kind.Episode && ep.Id > 0 && episodeIds[ep.Id].Count() == 1 &&

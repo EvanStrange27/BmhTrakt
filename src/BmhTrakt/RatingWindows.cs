@@ -406,6 +406,8 @@ internal sealed partial class TrayApp
             _ = LoadAudienceAsync(site);
         }
 
+        MatchChoice[] Suggestions(RatingSite site) => WatchSuggestions.ForRating(watch.Busy ? null : watch.View, media, site);
+
         async Task MatchAsync(RatingSite site)
         {
             if (busy || matching || checking.Contains(site) || store.CurrentAccount != account || windowStop.IsCancellationRequested) return;
@@ -421,7 +423,7 @@ internal sealed partial class TrayApp
                     await using var process = await McpProcess.OpenAsync(site, windowStop);
                     var ratings = new McpRatings(site, process.Client);
                     if (windowStop.IsCancellationRequested || store.CurrentAccount != account) return;
-                    var target = RatingMatchWindow.Choose(window, site, media, ratings, windowStop);
+                    var target = RatingMatchWindow.Choose(window, site, media, ratings, windowStop, Suggestions(site));
                     if (target is null || windowStop.IsCancellationRequested || store.CurrentAccount != account ||
                         store.FindDraft(key) is not { } latest || latest.Published(site)) return;
                     RememberTarget(site, target);
@@ -649,7 +651,7 @@ internal sealed partial class TrayApp
                                 }
                                 if (known is null)
                                 {
-                                    var target = RatingMatchWindow.Choose(window, site, media, ratings, stop, submitting: true)
+                                    var target = RatingMatchWindow.Choose(window, site, media, ratings, stop, Suggestions(site), submitting: true)
                                         ?? throw new RatingMatchPendingException();
                                     Guard();
                                     RememberTarget(site, target);

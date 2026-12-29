@@ -37,6 +37,10 @@ internal static partial class McpRatingChecks
             (await douban.AccountAsync(stop)).Account == "豆瓣已登录", "local stdio checks both accounts");
         check((await imdb.SearchAsync("Example", stop)).Single().Target == "https://www.imdb.com/title/tt1234567/" &&
             (await douban.SearchAsync("例子", stop)).Single().Title == "例子", "reads both MCP search shapes and UTF-8 titles");
+        check((await imdb.MatchChoicesAsync("Example", Kind.Episode, stop)).Length == 0 &&
+            (await imdb.MatchChoicesAsync("Example", Kind.Movie, stop)).Single().Detail.Contains("tt1234567") &&
+            (await douban.MatchChoicesAsync("例子", Kind.Season, stop)).Single().Target == "https://movie.douban.com/subject/101/",
+            "manual suggestions omit known IMDb type mismatches and retain Douban entries awaiting verification");
 
         const string movie = "https://www.imdb.com/title/tt1234567/";
         const string episode = "https://www.imdb.com/title/tt0000099/";

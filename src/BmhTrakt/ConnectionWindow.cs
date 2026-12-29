@@ -34,7 +34,7 @@ internal sealed partial class TrayApp
 
     private TabControl? pages;
     private Action? refreshAccounts;
-    private Action? refreshMatches;
+    private Action<string?>? refreshMatches;
     private event Action? SyncModeChanged;
     private enum SettingsPage { Accounts, Recent, Matches }
 
@@ -98,7 +98,8 @@ internal sealed partial class TrayApp
         {
             panel = null;
             pages = null;
-            refreshAccounts = refreshMatches = null;
+            refreshAccounts = null;
+            refreshMatches = null;
             scanStatus = null;
             previewText = null;
             unmatched = null;
@@ -110,7 +111,7 @@ internal sealed partial class TrayApp
     }
 
     // Put the elastic field first in the keyboard order, even when its actions are docked right.
-    private static Grid FieldRow(FrameworkElement field, params Button[] actions)
+    internal static Grid FieldRow(FrameworkElement field, params Button[] actions)
     {
         var row = new Grid();
         row.ColumnDefinitions.Add(new());
@@ -361,19 +362,29 @@ internal sealed partial class TrayApp
     {
         var page = new StackPanel();
         var form = new StackPanel();
-        var list = unmatched = new ListBox { DisplayMemberPath = nameof(RecentItem.Display), MaxHeight = 210 };
+        var list = unmatched = new ListBox { DisplayMemberPath = nameof(RecentItem.Display), MaxHeight = 112 };
         ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
         AutomationProperties.SetName(list, "待匹配的最近观看条目");
-        form.Children.Add(ui.Label("选择作品", 17));
+        bool deleted = false;
+        var heading = ui.Label("选择作品", 17);
+        var toggle = ui.Button("");
+        var remove = ui.Button("删除");
+        var bar = FieldRow(heading, toggle, remove);
+        bar.Margin = new Thickness(0, 0, 0, 6);
+        form.Children.Add(bar);
         form.Children.Add(list);
+        var editor = new StackPanel();
+        form.Children.Add(editor);
+        var candidates = new ContentControl { Margin = new Thickness(0, 14, 0, 0) };
+        editor.Children.Add(candidates);
         var field = ui.Label("Trakt 作品链接或数字 ID");
         field.Margin = new Thickness(0, 15, 0, 0);
-        form.Children.Add(field);
+        editor.Children.Add(field);
         var mapping = ui.Input();
         AutomationProperties.SetName(mapping, field.Text);
-        form.Children.Add(mapping);
+        editor.Children.Add(mapping);
         var hint = ui.Label("", 13, muted: true);
-        form.Children.Add(hint);
+        editor.Children.Add(hint);
         var result = Feedback(ui);
         var save = ui.Button("", primary: true);
         void UpdateAction() => save.Content = !save.IsEnabled ? "正在核对…" :
@@ -391,28 +402,68 @@ internal sealed partial class TrayApp
         var recent = ui.Button("查看最近观看", (_, _) => pages!.SelectedIndex = (int)SettingsPage.Recent);
         recent.Margin = new Thickness(0, 10, 0, 0);
         empty.Children.Add(recent);
-        var card = ui.Card(form);
-        page.Children.Add(card);
-        page.Children.Add(empty);
+        form.Children.Add(empty);
+        page.Children.Add(ui.Card(form));
         string? selectedKey = null;
-        refreshMatches = () =>
+        void SelectItem()
         {
-            bool pending = list.Items.Count > 0;
-            card.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
-            empty.Visibility = pending ? Visibility.Collapsed : Visibility.Visible;
-            var tab = (TabItem)pages!.Items[(int)SettingsPage.Matches];
-            tab.Header = pending ? $"待匹配条目  {list.Items.Count}" : "待匹配条目";
-            if (list.SelectedItem is not RecentItem item) return;
-            if (selectedKey != item.Key)
-            {
-                selectedKey = item.Key;
-                mapping.Clear();
-                result.Text = "";
-            }
-            hint.Text = item.IsEpisode ? "剧集缺少季号时，请粘贴对应季的 Trakt 链接。" : "请使用 Trakt 电影页面的链接或编号。";
+            var item = list.SelectedItem as RecentItem;
+            string? editableKey = deleted ? null : item?.Key;
+            if (selectedKey == editableKey) return;
+            selectedKey = editableKey;
+            candidates.Content = null;
+            mapping.Clear();
+            result.Text = "";
+            if (item is null || deleted) return;
             list.ScrollIntoView(item);
+            hint.Text = item.IsEpisode ? "剧集缺少季号时，请选择对应季，或粘贴该季的 Trakt 链接。" : "选择候选或填写 Trakt 电影链接。";
+            candidates.Content = new MatchPicker(ui, RatingSite.Trakt, mapping, item.Title,
+                (query, token) => trakt.RecentChoicesAsync(item, query, token),
+                (choice, token) => trakt.MatchSeasonsAsync(TraktSearch.For(item), choice.ShowId!.Value, choice.Title, token));
+        }
+        bool refreshing = false;
+        refreshMatches = key =>
+        {
+            var pending = runner.Mappings.Read();
+            var removed = runner.Mappings.Read(deleted: true);
+            if (removed.Length == 0 || key is not null) deleted = false;
+            key ??= (list.SelectedItem as RecentItem)?.Key;
+            var items = (deleted ? removed : pending).Select(match => match.Item).ToArray();
+            refreshing = true;
+            list.ItemsSource = items;
+            list.SelectedItem = items.FirstOrDefault(i => i.Key == key) ?? items.FirstOrDefault();
+            refreshing = false;
+            var tab = (TabItem)pages!.Items[(int)SettingsPage.Matches];
+            tab.Header = pending.Length > 0 ? $"待匹配条目  {pending.Length}" : "待匹配条目";
+            heading.Text = deleted ? "已删除" : "选择作品";
+            toggle.Content = deleted ? "返回待匹配" : $"已删除  {removed.Length}";
+            toggle.Visibility = removed.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            remove.Content = deleted ? "恢复" : "删除";
+            remove.Foreground = deleted ? ui.Text : ui.Danger;
+            bar.Visibility = items.Length > 0 || removed.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            heading.Visibility = list.Visibility = remove.Visibility = items.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            empty.Visibility = items.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            editor.Visibility = save.Visibility = items.Length > 0 && !deleted ? Visibility.Visible : Visibility.Collapsed;
+            SelectItem();
         };
-        list.SelectionChanged += (_, _) => refreshMatches?.Invoke();
+        list.SelectionChanged += (_, _) => { if (!refreshing) SelectItem(); };
+        toggle.Click += (_, _) => { deleted = !deleted; RefreshPendingMatches(); };
+        remove.Click += (_, _) =>
+        {
+            if (list.SelectedItem is not RecentItem item) return;
+            bool deleting = !deleted;
+            if (deleting && !ui.Confirm(panel, "删除待匹配条目？",
+                $"「{item.Display}」将移到「已删除」，再次扫描时不再提醒。爆米花和 Trakt 的记录会保留。",
+                "删除", destructive: true)) return;
+            if (runner.IsBusy)
+            {
+                result.Foreground = ui.Warning;
+                result.Text = "正在核对记录，请稍后再试。";
+                return;
+            }
+            runner.Mappings.SetDeleted(item.Key, deleting);
+            RefreshPendingMatches(deleting ? null : item.Key);
+        };
         mapping.TextChanged += (_, _) => result.Text = "";
         save.Click += async (_, _) =>
         {
@@ -427,7 +478,7 @@ internal sealed partial class TrayApp
             try
             {
                 bool liveAtStart = runner.Live;
-                save.IsEnabled = list.IsEnabled = mapping.IsEnabled = false;
+                save.IsEnabled = list.IsEnabled = editor.IsEnabled = bar.IsEnabled = false;
                 UpdateAction();
                 if (!await runner.SaveMappingAsync(item, id, season, exit.Token))
                 {
@@ -448,7 +499,7 @@ internal sealed partial class TrayApp
             }
             finally
             {
-                save.IsEnabled = list.IsEnabled = mapping.IsEnabled = true;
+                save.IsEnabled = list.IsEnabled = editor.IsEnabled = bar.IsEnabled = true;
                 UpdateAction();
             }
         };
@@ -499,22 +550,14 @@ internal sealed partial class TrayApp
         unmatched?.Focus();
     }
 
-    private void RefreshPendingMatches(string? key = null)
-    {
-        if (unmatched is null) return;
-        key ??= (unmatched.SelectedItem as RecentItem)?.Key;
-        var items = runner.Mappings.Read().Select(match => match.Item).ToArray();
-        unmatched.ItemsSource = items;
-        unmatched.SelectedItem = items.FirstOrDefault(item => item.Key == key) ?? items.FirstOrDefault();
-        refreshMatches?.Invoke();
-    }
+    private void RefreshPendingMatches(string? key = null) => refreshMatches?.Invoke(key);
 
     private static bool TryTraktMapping(string text, bool episode, out string id, out int? season)
     {
         id = text.Trim();
         season = null;
         if (int.TryParse(id, out var numeric) && numeric > 0) return true;
-        if (!Uri.TryCreate(id, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
+        if (!Uri.TryCreate(id, UriKind.Absolute, out var uri) || uri.Scheme != "https" || !uri.IsDefaultPort || uri.UserInfo.Length != 0 ||
             uri.IdnHost is not ("trakt.tv" or "app.trakt.tv" or "www.trakt.tv")) return false;
         var match = Regex.Match(uri.AbsolutePath, episode ? @"^/shows/([a-zA-Z0-9-]+)(?:/seasons/(\d+))?/?$" : @"^/movies/([a-zA-Z0-9-]+)/?$");
         if (!match.Success) return false;

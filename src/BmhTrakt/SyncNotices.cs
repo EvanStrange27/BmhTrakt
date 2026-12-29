@@ -4,33 +4,44 @@ using System.Linq;
 
 namespace BmhTrakt;
 
-internal sealed record PendingMatch(RecentItem Item, bool Notified = false);
+internal sealed record PendingMatch(RecentItem Item, bool Notified = false, bool Deleted = false);
 
 internal sealed class PendingMatches(LocalStore store)
 {
     private const string StorageKey = "pending_matches";
 
-    public PendingMatch[] Read() => store.GetJson<PendingMatch[]>(StorageKey) ?? [];
+    private PendingMatch[] All() => store.GetJson<PendingMatch[]>(StorageKey) ?? [];
+
+    public PendingMatch[] Read(bool deleted = false) => All().Where(m => m.Deleted == deleted).ToArray();
+
+    // Keep the decision with the exact card, so a progress change or a restart
+    // cannot re-queue it. A successful resolution clears the decision too.
+    public bool SetDeleted(string key, bool deleted)
+    {
+        var entries = All();
+        int index = Array.FindIndex(entries, m => m.Item.Key == key && m.Deleted != deleted);
+        if (index < 0) return false;
+        entries[index] = entries[index] with { Deleted = deleted, Notified = true };
+        store.SetJson(StorageKey, entries);
+        return true;
+    }
 
     public void Observe(IReadOnlyList<RecentItem> seen, IReadOnlyList<RecentItem> unmatched)
     {
-        var prior = Read();
+        var prior = All();
         var pending = prior.ToDictionary(entry => entry.Item.Key);
         var unresolved = unmatched.Select(item => item.Key).ToHashSet();
         foreach (var item in seen)
             if (!unresolved.Contains(item.Key)) pending.Remove(item.Key);
         foreach (var item in unmatched)
-        {
-            bool notified = pending.TryGetValue(item.Key, out var existing) && existing.Notified;
-            pending[item.Key] = new(item, notified);
-        }
+            pending[item.Key] = pending.TryGetValue(item.Key, out var existing) ? existing with { Item = item } : new(item);
         SaveIfChanged(prior, pending.Values.ToArray());
     }
 
     public void MarkNotified(IEnumerable<PendingMatch> matches)
     {
         var keys = matches.Select(entry => entry.Item.Key).ToHashSet();
-        var prior = Read();
+        var prior = All();
         SaveIfChanged(prior, prior.Select(entry => keys.Contains(entry.Item.Key) ? entry with { Notified = true } : entry).ToArray());
     }
 

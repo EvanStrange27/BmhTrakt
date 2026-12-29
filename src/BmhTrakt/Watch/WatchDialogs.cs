@@ -308,10 +308,32 @@ internal sealed partial class WatchWindow
         var trakt = ui.Input();
         var imdb = ui.Input(row.ImdbId ?? "");
         var db = ui.Input(row.DoubanId ?? "");
-        imdb.IsReadOnly = row.Key.StartsWith("I:", StringComparison.Ordinal);
+        imdb.IsReadOnly = !WatchSuggestions.CanEdit(view, row, RatingSite.Imdb);
         db.IsReadOnly = row.Key.StartsWith("D:", StringComparison.Ordinal);
-        void Field(string service, string label, TextBox? input)
+        var msg = ui.Label("");
+        AutomationProperties.SetLiveSetting(msg, AutomationLiveSetting.Polite);
+        if (row.Media?.Kind is null or Kind.Season && !row.Excluded && !row.MatchDeleted)
         {
+            // Only the existing, independently verified plan can use the
+            // one-step confirmation path. Keep all manual suggestions separate.
+            foreach (var proposal in WatchCandidates.Build(view).Where(c => c.Key == row.Key ||
+                db.IsReadOnly && c.Link.Douban == row.DoubanId || imdb.IsReadOnly && c.Link.WholeSeries == row.ImdbId))
+            {
+                var review = ui.Button("核对候选", (_, _) =>
+                {
+                    if (!ui.Confirm(dialog, "确认季度匹配？", proposal.Link.Media.Label + "\n" + proposal.Evidence +
+                        "\n\n仅保存本地匹配，写入平台需另行确认。", "保存匹配")) return;
+                    try { sync.ConfirmCandidates(view, [proposal]); dialog.Close(); }
+                    catch (WatchFailure error) { msg.Foreground = ui.Danger; msg.Text = error.Message; }
+                });
+                fields.Children.Add(TrayApp.FieldRow(ui.Label(proposal.Link.Media.Label + " · " + proposal.Evidence, 13), review));
+            }
+        }
+        ContentControl? expanded = null;
+        Button? current = null;
+        void Field(RatingSite site, string label, TextBox? input)
+        {
+            var service = site.Name();
             var heading = new DockPanel { Margin = new Thickness(0, 4, 0, 2) };
             var icon = ui.ServiceIcon(service, 20);
             icon.Margin = new Thickness(0, 0, 8, 0);
@@ -321,35 +343,61 @@ internal sealed partial class WatchWindow
             fields.Children.Add(heading);
             if (input is null) return;
             AutomationProperties.SetName(input, caption);
-            if (input.IsReadOnly) input.Background = ui.Canvas;
-            fields.Children.Add(input);
+            if (input.IsReadOnly)
+            {
+                input.Background = ui.Canvas;
+                fields.Children.Add(input);
+                return;
+            }
+            var candidates = new ContentControl();
+            var toggle = ui.Button("候选");
+            AutomationProperties.SetName(toggle, service + " 匹配候选");
+            fields.Children.Add(TrayApp.FieldRow(input, toggle));
+            fields.Children.Add(candidates);
+            void Toggle()
+            {
+                if (expanded is not null) expanded.Content = null;
+                if (current is not null) current.Content = "候选";
+                if (expanded == candidates) { expanded = null; current = null; return; }
+                var options = WatchSuggestions.For(view, row, site);
+                expanded = candidates;
+                current = toggle;
+                toggle.Content = "收起";
+                candidates.Content = new MatchPicker(ui, site, input, options.Query,
+                    (query, token) => sync.SearchAsync(view, options, query, token),
+                    (choice, token) => sync.SearchAsync(view, options, choice.Title, token, choice.ShowId), options.Local);
+            }
+            toggle.Click += (_, _) => Toggle();
+            if (expanded is null && input.Text.Length == 0) Toggle();
         }
         if (row.Media is null)
         {
-            Field("Trakt", "电影、季度或单集的官方链接", trakt);
-            fields.Children.Add(ui.Label("例如 https://trakt.tv/shows/friends/seasons/1", 13, true));
+            Field(RatingSite.Trakt, "电影、季度或单集的官方链接", trakt);
         }
-        else Field("Trakt", row.Media.Label + " · " + row.Key, null);
-        Field("IMDb", "编号或条目链接", imdb);
-        if (row.Media?.Kind != Kind.Episode) Field("豆瓣", "电影或独立季度的编号、链接", db);
+        else Field(RatingSite.Trakt, row.Key, null);
+        Field(RatingSite.Imdb, "编号或条目链接", imdb);
+        if (db.IsReadOnly || WatchSuggestions.CanEdit(view, row, RatingSite.Douban))
+            Field(RatingSite.Douban, "电影或独立季度的编号、链接", db);
         body.Children.Add(ui.Card(fields));
         body.Children.Add(ui.Label("仅保存编号对应关系，提交观看记录需要另行确认。剧集请逐季确认。", 13, true));
-        var msg = ui.Label("");
-        AutomationProperties.SetLiveSetting(msg, AutomationLiveSetting.Polite);
         body.Children.Add(msg);
         forget.Click += (_, _) =>
         {
             if (!sync.Busy && view == sync.View) sync.Forget(row);
             dialog.Close();
         };
+        bool validating = false;
         check.Click += async (_, _) =>
         {
             try
             {
+                if (sync.Busy || view != sync.View) throw new WatchFailure("预览已变化或正在刷新，请重新匹配。");
                 check.IsEnabled = forget.IsEnabled = fields.IsEnabled = false;
+                validating = true;
                 msg.Foreground = ui.Muted;
                 msg.Text = "正在核对条目…";
                 var mapping = await sync.ValidateAsync(row, new(trakt.Text, imdb.Text, db.Text));
+                validating = false;
                 if (!dialog.IsVisible) return;
                 if (ui.Confirm(dialog, "确认作品对应关系？", mapping.Summary, "保存匹配"))
                 {
@@ -364,9 +412,9 @@ internal sealed partial class WatchWindow
                 msg.Text = WatchEngine.ErrorText(error);
                 msg.BringIntoView();
             }
-            finally { check.IsEnabled = forget.IsEnabled = fields.IsEnabled = true; }
+            finally { validating = false; check.IsEnabled = forget.IsEnabled = fields.IsEnabled = true; }
         };
-        dialog.Closed += (_, _) => { if (!check.IsEnabled) sync.Cancel(); };
+        dialog.Closed += (_, _) => { if (validating) sync.Cancel(); };
         return dialog;
     }
 }

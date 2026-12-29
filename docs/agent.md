@@ -29,15 +29,19 @@ MCP 工具名在命令前加 `bmhtrakt_`，单词之间用下划线。例如 `ra
 | `watch restore` | 从 1.5.3 起，核对三个登录账号并恢复对应的本地预览。不会读取观看历史列表或提交操作。 |
 | `watch episodes` | 从 1.5.2 起，使用已有预览补查 IMDb 单集目录，保留原始扫描时间。没有预览时返回 `no_preview`。 |
 | `watch repair` | 从 1.6.2 起，仅复核已确认但读不到详情的 IMDb 单集。按需查相关剧的 IMDb 分集目录，不刷新历史或提交标记。 |
-| `watch list --filter pending` | 读取本机预览。支持 `all`、`pending`、`review`、`match`、`failed`、`deferred`、`excluded`、`done` 和分页参数。 |
+| `watch list --filter pending` | 读取本机预览。支持 `all`、`pending`、`review`、`match`、`failed`、`deferred`、`excluded`、`deleted`、`done` 和分页参数。 |
 | `watch plan --target imdb --scope queued` | 从本地生成单个目标平台的计划，返回操作数、待补评分数、待补已看数和计划摘要。 |
 | `watch apply --target imdb --scope queued --mode live --plan <摘要>` | 实际提交指定计划。只在用户授权后执行，保留目标已有评分。 |
 | `watch candidates` / `watch confirm --plan <摘要>` | 分页核对季度匹配依据及影响，确认后仅保存本地匹配。 |
+| `watch suggestions --key KEY --target trakt` | 按行查询 Trakt、IMDb 或豆瓣候选。优先用本地预览，缺少候选时联网搜索。可加 `--query 片名` 改用在线搜索，或加 `--show 123` 查询 Trakt 季度。仅供在校对窗口中核对，不能用于 `watch confirm`。 |
+| `watch dismiss --key KEY` | 删除一条跨平台匹配提醒，同一行的待同步操作保留。`watch list --filter deleted` 查看已删除项，`watch dismiss --key KEY --restore true` 恢复。 |
 | `watch login --target imdb` | 打开登录窗口，由用户完成登录。 |
 | `watch list --source douban --kind movie --filter pending` | 筛选豆瓣已看但尚未补齐的电影。`source` 可选 `douban`、`trakt`、`imdb` 或 `all`，`kind` 可选 `movie`、`episode`、`season`、`unknown` 或 `all`。 |
 | `ratings list` | 读取最近七天的待评分项目及各平台已确认的分数和分制。 |
 | `ratings check --key KEY` | 在实际同步模式下查询尚未确认的个人评分，更新本地记录。`partial` 时查看 `pendingChecks`。不提交评分。 |
 | `matches list` · `matches set --key KEY --trakt ID或链接` | 列出待匹配条目，或验证并保存 Trakt 映射。 |
+| `matches candidates --key KEY` | 查询 Trakt 候选，可加 `--query 片名`。结果有 `showId` 时，用 `--show 编号` 选择该剧的具体季。核对后可把候选的 `target` 传给 `matches set`。 |
+| `matches delete --key KEY` · `matches restore --key KEY` | 删除或恢复最近观看的待匹配条目。`matches list --deleted true` 查看已删除项。删除不会更改平台记录。 |
 | `open --view settings` | 打开窗口。还支持 `watch`、`about`、`ratings`、`matches` 和 `rating --key KEY`。 |
 | `schedule set --enabled true --minutes 60` | 修改定时同步开关、间隔或两者。分钟数为正整数。 |
 | `update check` | 查询最新稳定版和已下载版本，返回可用更新的版本、大小和 SHA-256。 |

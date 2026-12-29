@@ -118,9 +118,7 @@ internal sealed partial class TraktClient
         if (cached is not null) return cached;
         var negativeKey = "unmatched:" + item.TitleKey;
         if (store.GetJson<DateTimeOffset>(negativeKey) > DateTimeOffset.UtcNow) return null;
-        var search = $"search/{kind}?query={Escape(item.Title)}&limit=12";
-        if (item.Year is int year) search += $"&years={year}";
-        var results = (await RequestAsync(search, HttpMethod.Get, null, null, stop)).Items()
+        var results = (await SearchTitlesAsync(kind, item.Title, item.Year, stop)).Items()
             .Select(result => result.Prop(kind)).Where(node => node.Prop("ids").Number("trakt").HasValue)
             .Where(node => !item.Year.HasValue || node.Number("year") == item.Year).ToArray();
         var key = RecentItem.Normalize(item.Title);

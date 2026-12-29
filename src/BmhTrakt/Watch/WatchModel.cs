@@ -78,6 +78,7 @@ internal sealed class WatchJournal
 {
     public WatchOptions Options { get; set; } = new();
     public HashSet<string> Excluded { get; init; } = new();
+    public HashSet<string> DeletedMatches { get; init; } = new();
     public HashSet<string> Approved { get; init; } = new();
     // A combined write may have succeeded only for the watch. Restoring it may
     // drop that part, but never add a new target, change the score, or re-watch.
@@ -123,7 +124,8 @@ internal sealed record WatchRow(string Key, string Title, Media? Media, string? 
     string[] Signals, bool Excluded, string? Failure, string? Scope = null,
     int? TraktRating = null, int? ImdbRating = null, int? DoubanRating = null, string? ParentKey = null)
 {
-    public bool NeedsMatch => Issue is not null;
+    public bool MatchDeleted { get; init; }
+    public bool NeedsMatch => Issue is not null && !MatchDeleted;
     public bool Pending => Tasks.Count > 0 && !Excluded;
     public bool Review => Pending && Tasks.Any(task => task.ManualReview);
     // Older journals recorded unattempted operations alongside actual write errors.
@@ -131,7 +133,7 @@ internal sealed record WatchRow(string Key, string Title, Media? Media, string? 
     public bool Deferred => IsDeferred(Failure);
     public bool Failed => Failure is not null && !Deferred;
     public bool Group => Media?.Kind == Kind.Season && (!Trakt || !Imdb) || Key.StartsWith("I:", StringComparison.Ordinal) && Scope is not null;
-    public bool Done => !Group && !Pending && !Excluded && !NeedsMatch && Failure is null;
+    public bool Done => !Group && !Pending && !Excluded && Issue is null && Failure is null;
     public string Reason => Excluded ? "已排除" : Failure ?? Issue ?? (Pending ? "待同步" : "已同步");
     public string Detail => string.Join(" · ", new[] { Scope, Failure, Issue }
         .Concat(Tasks.Select(job => job.Action)).Where(s => !string.IsNullOrEmpty(s)).Distinct());

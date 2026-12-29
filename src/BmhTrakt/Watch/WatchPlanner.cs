@@ -286,7 +286,12 @@ internal sealed class WatchPlanner(WatchSnapshot snapshot, WatchCatalog catalog,
         // A paused target must not obscure a real error on another target for the same work.
         var failed = row.Tasks.Select(task => journal.Errors.GetValueOrDefault(task.Key))
             .OfType<string>().OrderBy(WatchRow.IsDeferred).FirstOrDefault();
-        rows.Add(row with { Excluded = row.Excluded || row.Identities().Any(journal.Excluded.Contains), Failure = failed, Signals = signals.ToArray() });
+        rows.Add(row with
+        {
+            Excluded = row.Excluded || row.Identities().Any(journal.Excluded.Contains),
+            MatchDeleted = row.Issue is not null && journal.DeletedMatches.Contains(row.Key),
+            Failure = failed, Signals = signals.ToArray()
+        });
     }
 
     private int? TraktScore(Media m) => snapshot.Ratings.TryGetValue(m.Key, out var vote) ? vote : null;

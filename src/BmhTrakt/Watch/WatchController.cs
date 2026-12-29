@@ -53,6 +53,8 @@ internal sealed partial class TrayApp
 internal sealed class WatchController
 {
     private readonly WatchEngine engine;
+    private readonly TraktClient trakt;
+    private readonly Func<RatingSite, SemaphoreSlim> gate;
     private readonly Func<bool> live;
     private readonly CancellationToken exit;
     private readonly Action<Action> dispatch;
@@ -69,6 +71,8 @@ internal sealed class WatchController
         CancellationToken exit, Func<CancellationToken, IWatchSession>? connect = null)
     {
         this.exit = exit;
+        this.trakt = trakt;
+        this.gate = gate;
         var dispatcher = Dispatcher.CurrentDispatcher;
         dispatch = action => dispatcher.BeginInvoke(action);
         live = () => runner.Live;
@@ -320,6 +324,49 @@ internal sealed class WatchController
         Changed?.Invoke();
     }
 
+    public bool SetMatchDeleted(WatchView expected, WatchRow[] selection, bool deleted)
+    {
+        if (Busy || View != expected || selection.Length == 0 ||
+            selection.Any(row => !Matches(row, deleted ? "match" : "deleted"))) return false;
+        // Dismissing an unresolved destination must not revoke approved operations
+        // for the other destinations or exclude related episodes.
+        view = engine.Update(expected, (journal, _) =>
+        {
+            foreach (var row in selection)
+                if (deleted) journal.DeletedMatches.Add(row.Key);
+                else journal.DeletedMatches.Remove(row.Key);
+        });
+        Changed?.Invoke();
+        return true;
+    }
+
+    public async Task<MatchChoice[]> SearchAsync(WatchView expected, WatchSuggestions suggestions,
+        string query, CancellationToken stop, int? show = null)
+    {
+        if (expected != View) throw new WatchFailure("预览已变化，请重新匹配。");
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop, exit);
+        var token = lifetime.Token;
+        var site = suggestions.Site;
+        MatchChoice[] result;
+        if (site == RatingSite.Trakt)
+            result = show.HasValue ? await trakt.MatchSeasonsAsync(suggestions.Source, show.Value, query, token)
+                : await trakt.MatchTitlesAsync(suggestions.Source, query, token);
+        else
+        {
+            var mutex = gate(site);
+            await mutex.WaitAsync(token);
+            try
+            {
+                await using var process = await McpProcess.OpenAsync(site, token);
+                result = await new McpRatings(site, process.Client).MatchChoicesAsync(query, suggestions.Source.Kind, token);
+            }
+            finally { mutex.Release(); }
+        }
+        token.ThrowIfCancellationRequested();
+        if (expected != View) throw new WatchFailure("预览已变化，请重新匹配。");
+        return result;
+    }
+
     public async Task<WatchMapping> ValidateAsync(WatchRow row, WatchMappingInput input)
     {
         if (Busy || View is not { } data) throw new WatchFailure("请等待当前操作完成。");
@@ -381,8 +428,9 @@ internal sealed class WatchController
     public static bool Matches(WatchRow row, string? filter) => filter switch
     {
         "pending" => row.Pending, "review" => row.Review, "match" => row.NeedsMatch && !row.Excluded,
+        "deleted" => row.MatchDeleted,
         "failed" => row.Failed && !row.Excluded, "deferred" => row.Deferred && !row.Excluded, "excluded" => row.Excluded,
-        "done" => row.Done, _ => true
+        "done" => row.Done, _ => !row.MatchDeleted || row.Pending || row.Excluded
     };
 
     public object Status()
@@ -397,11 +445,11 @@ internal sealed class WatchController
             interruptions = v?.Journal.Interruptions,
             fullScan = v?.Snapshot.FullAt, automatic = v?.Journal.Options.Automatic ?? false,
             paused = v?.Journal.Paused ?? false, next = v?.Journal.NextRun, ratings = v?.Journal.Options.Ratings ?? false,
-            total = rows.Length, trakt = v?.Snapshot.Trakt.Count, imdb = v?.Snapshot.Imdb.Count, douban = v?.Snapshot.Douban.Count,
+            total = rows.Count(r => Matches(r, "all")), trakt = v?.Snapshot.Trakt.Count, imdb = v?.Snapshot.Imdb.Count, douban = v?.Snapshot.Douban.Count,
             pending = rows.Count(r => r.Pending), operations = rows.Where(r => r.Pending).Sum(r => r.Tasks.Count),
             done = rows.Count(r => r.Done), review = rows.Count(r => r.Review), unmatched = rows.Count(r => Matches(r, "match")),
             failed = rows.Count(r => Matches(r, "failed")), deferred = rows.Count(r => Matches(r, "deferred")),
-            excluded = rows.Count(r => r.Excluded),
+            excluded = rows.Count(r => r.Excluded), deleted = rows.Count(r => r.MatchDeleted),
             queued = v?.Journal.Approved.Count ?? 0
         };
     }
@@ -427,7 +475,7 @@ internal sealed class WatchController
         return current.Rows.Where(row => Matches(row, filter) && InScope(row, source, kind)).Select(row => new
         {
             row.Key, row.Title, row.Trakt, row.Imdb, row.Douban, row.At, row.TraktRating, row.ImdbRating, row.DoubanRating,
-            row.Pending, row.Review, row.Excluded, row.Issue, row.Failure, row.Deferred, row.Scope, row.ImdbId, row.DoubanId,
+            row.Pending, row.Review, row.Excluded, row.MatchDeleted, row.Issue, row.Failure, row.Deferred, row.Scope, row.ImdbId, row.DoubanId,
             targets = row.Excluded ? [] : row.Tasks.Select(t => new { site = t.Site.Name(), t.Id, t.AddWatch,
                 t.Rating, t.ManualReview, queued = current.Journal.Approved.Contains(t.Key),
                 failure = current.Journal.Errors.GetValueOrDefault(t.Key) }).ToArray(),

@@ -624,6 +624,22 @@ internal static class WatchChecks
         try { await resolver.MatchAsync(missing, new("https://trakt.tv/movies/interstellar-2014", "tt0111161", "1889243")); }
         catch (WatchFailure) { failed = true; }
         check(failed, "a different IMDb title cannot silently replace a verified Trakt ID");
+        var series = new WatchTitle("tt1000000", "Series", "series", false);
+        var subject = new WatchTitle("503", "系列 第二季", "series", true, Count: 10, Other: "tt1000001");
+        var season = new Media(Kind.Season, 222, series.Title, 2024, 111, 2);
+        var premiere = new Media(Kind.Episode, 333, series.Title, 2024, 111, 2, 1, subject.Other);
+        var seasonSource = new Session
+        {
+            Show = new(111, series.Title, series.Id, true, [new(season, [premiere], 10)], Now),
+            Details = { [series.Id] = series, [subject.Id] = subject }
+        };
+        seasonSource.Data.Douban[subject.Id] = subject;
+        var catalogWithSeason = new WatchCatalog { Details = { [subject.Id] = subject } };
+        var origin = WatchPlanner.Build(seasonSource.Data, catalogWithSeason, new()).Rows.Single();
+        var seasonResolver = new WatchResolver(seasonSource, seasonSource.Data, catalogWithSeason, new());
+        var selection = await seasonResolver.MatchAsync(origin, new("https://trakt.tv/shows/111/seasons/2", subject.Other!, subject.Id));
+        check(selection.Link.Media == season && selection.Link.Douban == subject.Id && selection.Summary.Contains(series.Title) &&
+            catalogWithSeason.Confirmed.Count == 0, "an exact premiere hint resolves to the verified parent series for manual review");
         mock.LookupError = new HttpRequestException("error", null, HttpStatusCode.TooManyRequests);
         var outage = new WatchResolver(mock, snapshot, new(), WatchIndex.Instance);
         await outage.EnrichAsync(_ => { }, () => { }, default);
@@ -638,6 +654,8 @@ internal static class WatchChecks
         public bool StopReading;
         public int HistoryReads;
         public Exception? LookupError;
+        public WatchShow? Show;
+        public Dictionary<string, WatchTitle> Details { get; } = new();
         public Exception? DetailError;
         public ExternalEpisode[] Episodes = [];
         public int EpisodeQueries;
@@ -677,10 +695,10 @@ internal static class WatchChecks
         public Task<WatchLookup?> LookupAsync(string imdb) => LookupError is null ?
             Task.FromResult<WatchLookup?>(imdb == Movie.Imdb ? new(Movie) : null) : throw LookupError;
         public Task<Media> MovieAsync(string slug) => Task.FromResult(Movie);
-        public Task<WatchShow> ShowAsync(string slug) => throw new InvalidOperationException();
+        public Task<WatchShow> ShowAsync(string slug) => Task.FromResult(Show ?? throw new InvalidOperationException());
         public Task<WatchTitle?> DetailAsync(RatingSite site, string id) => DetailError is null ?
-            Task.FromResult<WatchTitle?>(site == RatingSite.Imdb ?
-                IMDb(Movie) : Entry(id) with { Kind = "movie", Other = Movie.Imdb }) : throw DetailError;
+            Task.FromResult<WatchTitle?>(Details.GetValueOrDefault(id) ?? (site == RatingSite.Imdb ?
+                IMDb(Movie) : Entry(id) with { Kind = "movie", Other = Movie.Imdb })) : throw DetailError;
         public Task<WatchTitle?> SearchAsync(string imdb) => Task.FromResult<WatchTitle?>(null);
         public Task<ExternalEpisode[]> EpisodesAsync(string imdb)
         {

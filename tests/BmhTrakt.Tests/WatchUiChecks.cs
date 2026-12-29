@@ -41,6 +41,9 @@ internal static class WatchUiChecks
             var catalog = WatchChecks.Movies();
             catalog.Titles["Movie:90"] = new(Kind.Movie, 90, "肖申克的救赎", 1994, Imdb: "tt0111161");
             snapshot.Imdb["tt0108778"] = new("tt0108778", "老友记", "series", true, WatchChecks.Now.AddDays(-1));
+            var firstSeason = new Media(Kind.Season, 7001, "Friends", 1994, 90, 1);
+            catalog.Shows[90] = new(90, firstSeason.Title, "tt0108778", true,
+                [new(firstSeason, [], 24), new(firstSeason with { Id = 7002, Season = 2 }, [], 24)], WatchChecks.Now);
             for (int n = 0; n < 1200; n++)
             {
                 var ep = new Media(Kind.Episode, 300 + n, "示例剧集", 2020, 51, 1 + n / 20, n % 20 + 1, $"tt{320000 + n}");
@@ -80,11 +83,33 @@ internal static class WatchUiChecks
                 "empty history explains the current account scope");
             history.Close();
             var mapping = window.MatchDialog(controller.View!, controller.View!.Rows.First(row => row.Media is null));
-            Render(mapping, 560, 540, folder, "match");
+            Render(mapping, 620, 660, folder, "match");
             check(Find<TextBox>((DependencyObject)mapping.Content).All(input =>
                 System.Windows.Automation.AutomationProperties.GetName(input).Length > 0),
                 "every match field includes its platform in the accessible name");
+            var choices = Find<ListBox>((DependencyObject)mapping.Content).Single();
+            choices.SelectedIndex = 1;
+            check(choices.Items.Count == 2 && Find<TextBox>((DependencyObject)mapping.Content)
+                .Any(t => t.Text == "https://trakt.tv/shows/90/seasons/2") && controller.View!.Catalog.Confirmed.Count == 0 &&
+                session.Writes.Count == 0, "choosing a local series candidate fills an explicit season without committing");
+            Render(mapping, 560, 540, folder, "match-selected");
             mapping.Close();
+            var beforeDelete = controller.View!;
+            var unresolved = beforeDelete.Rows.Single(r => r.Key == "I:tt0108778");
+            var matchFilter = Find<Button>(content).Single(b => Equals(b.Content, "待匹配 2"));
+            matchFilter.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            table.SelectedIndex = 0;
+            Render(window, 822, 525, folder, "match-filter");
+            check(Find<Button>(content).Single(b => Equals(b.Content, "删除待匹配")).IsEnabled &&
+                controller.SetMatchDeleted(beforeDelete, [unresolved], true) && table.Items.Count == 1 &&
+                storage.Load()!.Rows.Single(r => r.Key == unresolved.Key) is { MatchDeleted: true, Done: false, Excluded: false } &&
+                !controller.SetMatchDeleted(beforeDelete, [unresolved], true),
+                "delete removes only the selected unresolved row, persists and rejects stale views");
+            Find<Button>(content).Single(b => Equals(b.Content, "已删除 1")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            table.SelectedIndex = 0;
+            Find<Button>(content).Single(b => Equals(b.Content, "恢复待匹配")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            check(table.Items.Count == 1207 && storage.Load()!.Rows.Single(r => r.Key == unresolved.Key).NeedsMatch &&
+                session.HistoryReads == 0 && session.Writes.Count == 0, "restore brings back unresolved rows without platform activity");
             var review = window.ReviewDialog(controller.View!,controller.View!.Rows.SelectMany(row => row.Tasks).ToArray());
             Render(review, 690, 710, folder, "confirm");
             var confirm = (DependencyObject)review.Content;
@@ -202,11 +227,36 @@ internal static class WatchUiChecks
                 session.HistoryReads == 0 && session.Writes.Count == 0,
                 "legacy deferred actions remain pending without counting as failures or starting network requests");
             resumed.Close();
+            if (folder is not null)
+            {
+                var app = new TrayApp(store);
+                RecentItem[] cards = [new("同名电影", 2024, null, null, 72), new("示例剧集", null, null, 4, 80),
+                    new("另一部电影", 2019, null, null, 55)];
+                var pending = new PendingMatches(store);
+                pending.Observe(cards, cards);
+                pending.SetDeleted(cards[2].Key, true);
+                var recentWindow = app.CreateSettingsWindow();
+                Render(recentWindow, 654, 659, null, "");
+                var panel = (FrameworkElement)recentWindow.Content;
+                Find<TabControl>(panel).Single().SelectedIndex = 2;
+                Render(recentWindow, 654, 659, null, "");
+                var picker = Find<MatchPicker>(panel).Single();
+                var input = Find<TextBox>(panel).Single(t =>
+                    System.Windows.Automation.AutomationProperties.GetName(t).StartsWith("Trakt 作品链接"));
+                ((ContentControl)picker.Parent).Content = new MatchPicker(new Ui(), RatingSite.Trakt, input, cards[0].Title,
+                    (_, _) => throw new Exception("unexpected search"), local:
+                    [TraktSearch.Movie(71, cards[0].Title, 2024), TraktSearch.Movie(42, cards[0].Title, 1994)]);
+                Render(recentWindow, 654, 659, null, "");
+                Find<ListBox>(Find<MatchPicker>(panel).Single()).Single().SelectedIndex = 0;
+                Render(recentWindow, 654, 659, folder, "recent");
+                recentWindow.Close();
+                app.Shutdown();
+            }
         }
         finally { dir.Delete(true); }
     }
 
-    private static void WaitOnUi(Func<Task> action)
+    internal static void WaitOnUi(Func<Task> action)
     {
         var dispatcher = Dispatcher.CurrentDispatcher;
         var frame = new DispatcherFrame();

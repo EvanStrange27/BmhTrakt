@@ -56,7 +56,8 @@ internal sealed partial class TrayApp
             return Page(request, report?.Lines ?? [], new { at = report?.At, message = report?.Message });
         }
         if (name == "matches_list")
-            return Page(request, runner.Mappings.Read().Select(m => new { key = m.Item.Key, title = m.Item.Display, episode = m.Item.IsEpisode }));
+            return Page(request, runner.Mappings.Read(request.Arguments.TryGetValue("deleted", out var deleted) && deleted.GetBoolean())
+                .Select(m => new { key = m.Item.Key, title = m.Item.Display, episode = m.Item.IsEpisode, m.Deleted }));
         if (name == "ratings_list")
             return Page(request, store.ReadPendingRatings(DateTimeOffset.UtcNow).Select(RatingData));
 
@@ -98,6 +99,9 @@ internal sealed partial class TrayApp
                     if (watch.Busy || authorizing || mcpSignIns.Count > 0) return Busy();
                     try { return WatchSelection(request); }
                     catch (WatchFailure e) { return Reply.Error("invalid_selection", e.Message); }
+                case "watch_suggestions" or "watch_dismiss":
+                    if (watch.Busy || authorizing || mcpSignIns.Count > 0) return Busy();
+                    return await WatchMatchAsync(request);
                 case "watch_restore":
                     if (watch.Busy || authorizing || mcpSignIns.Count > 0) return Busy();
                     if (watch.View is not null) return Reply.Success(watch.Status(), "already_active", "已有预览。");
@@ -115,9 +119,26 @@ internal sealed partial class TrayApp
                     return Reply.Success(watch.Status(), "started", "后台只读扫描已启动，请通过 watch status 查看结果。");
                 case "ratings_check":
                     return await CheckRatingAsync(request.Text("key")!);
-                case "matches_set":
+                case "matches_delete" or "matches_restore":
+                    if (runner.IsBusy) return Busy();
+                    bool remove = name == "matches_delete";
+                    if (!runner.Mappings.SetDeleted(request.Text("key")!, remove))
+                        return Reply.Error("not_found", "未在相应列表中找到该条目。");
+                    RefreshPendingMatches(remove ? null : request.Text("key"));
+                    return Reply.Success(new { key = request.Text("key"), deleted = remove });
+                case "matches_candidates" or "matches_set":
                     var item = runner.Mappings.Read().FirstOrDefault(m => m.Item.Key == request.Text("key"))?.Item;
                     if (item is null) return Reply.Error("not_found", "未找到该待匹配条目。");
+                    if (name == "matches_candidates")
+                    {
+                        if (trakt.ClientId is null) return Reply.Error("not_configured", "请先填写 Trakt Client ID。");
+                        var show = request.Number("show", 0);
+                        if (show > 0 && (!item.IsEpisode || item.Season.HasValue))
+                            return Reply.Error("invalid_selection", "仅缺少季号的剧集需要选择季度。");
+                        var choices = show > 0 ? await trakt.MatchSeasonsAsync(TraktSearch.For(item), show, item.Title, exit.Token)
+                            : await trakt.RecentChoicesAsync(item, request.Text("query") ?? item.Title, exit.Token);
+                        return Page(request, choices);
+                    }
                     if (runner.IsBusy || authorizing) return Busy();
                     if (!TryTraktMapping(request.Text("trakt")!, item.IsEpisode, out var id, out var season))
                         return Reply.Error("invalid_mapping", "请提供与条目类型对应的 Trakt 链接或数字 ID。");
@@ -158,6 +179,28 @@ internal sealed partial class TrayApp
     }
 
     private static Reply Busy() => Reply.Error("busy", "请等待当前操作完成，重启或退出前请先关闭应用窗口。");
+
+    private async Task<Reply> WatchMatchAsync(Request request)
+    {
+        if (watch.View is not { } view) return Reply.Error("no_preview", "请先恢复或扫描三端预览。");
+        bool restore = request.Arguments.TryGetValue("restore", out var flag) && flag.GetBoolean();
+        var row = view.Rows.FirstOrDefault(r => r.Key == request.Text("key") &&
+            WatchController.Matches(r, restore ? "deleted" : "match"));
+        if (row is null) return Reply.Error("not_found", "未在相应列表中找到该条目。");
+        if (request.Command == "watch_dismiss")
+            return watch.SetMatchDeleted(view, [row], !restore)
+                ? Reply.Success(new { row.Key, deleted = !restore }) : Busy();
+        var site = Enum.Parse<RatingSite>(request.Text("target")!, true);
+        if (!WatchSuggestions.CanEdit(view, row, site))
+            return Reply.Error("invalid_selection", "请选择可编辑的目标平台。");
+        var options = WatchSuggestions.For(view, row, site);
+        int show = request.Number("show", 0);
+        if (show > 0 && (options.Source.Kind == Kind.Movie || options.Source.Season.HasValue))
+            return Reply.Error("invalid_selection", "该条目无需选择季度。");
+        var query = request.Text("query");
+        if (options.Local.Length != 0 && query is null && show == 0) return Page(request, options.Local);
+        return Page(request, await watch.SearchAsync(view, options, query ?? options.Query, exit.Token, show > 0 ? show : null));
+    }
 
     private Reply WatchSelection(Request request)
     {

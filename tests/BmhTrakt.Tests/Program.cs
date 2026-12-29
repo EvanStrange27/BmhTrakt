@@ -343,6 +343,7 @@ finally
         if (File.Exists(database + suffix)) File.Delete(database + suffix);
 }
 await TraktHttpChecks.RunAsync(Check);
+await MatchChecks.RunAsync(Check);
 await ResumeChecks.RunAsync(Check);
 await RatingSyncChecks.RunAsync(Check);
 await ManualBatchChecks.RunAsync(Check);

@@ -18,6 +18,13 @@ internal sealed class RatingToolException(string message, string state) : Invali
 internal sealed record RatingCandidate(string Target, string Title, string Year, string Type)
 {
     public string Label => string.Join(" · ", new[] { Title, Year, Type, Target }.Where(text => text.Length != 0));
+    public Kind? ImdbKind => string.Concat(Type.Where(char.IsLetterOrDigit)).ToLowerInvariant() switch
+    {
+        "movie" or "short" or "shortfilm" or "tvmovie" => Kind.Movie,
+        "tvepisode" or "episode" => Kind.Episode,
+        "tvseries" or "tvminiseries" or "series" => Kind.Season,
+        _ => null
+    };
 }
 internal sealed record ImdbRating(RatingCandidate Title, int? Stars);
 internal sealed record ImdbRead(string State, int? Stars = null);
@@ -102,27 +109,27 @@ internal sealed class McpRatings(RatingSite site, McpClient client)
         return new(target, title, Text(detail, "year"), isSeries ? "剧集" : "电影");
     }
 
+    public async Task<MatchChoice[]> MatchChoicesAsync(string query, Kind? kind, CancellationToken stop) =>
+        (await SearchAsync(query, stop))
+            .Where(item => site != RatingSite.Imdb || kind is null || item.ImdbKind is null || item.ImdbKind == kind)
+            .Select(MatchChoice.From).ToArray();
+
     public async Task<ImdbRating> ReadImdbAsync(string target, Kind kind, CancellationToken stop)
     {
         var id = Id(target);
         var result = await CallAsync("get_my_rating", new() { ["title_id"] = id }, stop);
         var type = Text(result, "type");
-        var normalized = string.Concat(type.Where(char.IsLetterOrDigit)).ToLowerInvariant();
-        var correctKind = kind switch
-        {
-            Kind.Movie => normalized is "movie" or "short" or "shortfilm" or "tvmovie",
-            Kind.Episode => normalized is "tvepisode" or "episode",
-            _ => false
-        };
         var title = Text(result, "title");
-        if (Text(result, "id") != id || !correctKind || title.Length == 0) throw new RatingTargetException();
+        var candidate = new RatingCandidate(target, title, Text(result, "year"), type);
+        if (Text(result, "id") != id || kind == Kind.Season || candidate.ImdbKind != kind || title.Length == 0)
+            throw new RatingTargetException();
 
         var rating = Field(result, "myRating");
         var stars = Number(result, "myRating");
         // IMDb Personal MCP omits myRating when the title has no personal vote.
         if (rating.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined) && stars is not (>= 1 and <= 10))
             throw InvalidReply();
-        return new(new(target, title, Text(result, "year"), type), stars);
+        return new(candidate, stars);
     }
 
     public async Task<int?> ReadPersonalAsync(string target, Kind kind, CancellationToken stop)

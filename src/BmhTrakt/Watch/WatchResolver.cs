@@ -279,6 +279,12 @@ internal sealed class WatchResolver(IWatchSession client, WatchSnapshot snapshot
         if (row.Key.StartsWith("I:", StringComparison.Ordinal) && media.Kind == Kind.Season)
             db ??= catalog.Confirmed.GetValueOrDefault(media.Key)?.Douban;
         var imdb = Id(RatingSite.Imdb, input.Imdb) ?? (media.Kind == Kind.Season ? show?.Imdb : media.Imdb);
+        // A Douban season may list its premiere instead of the series. Only
+        // translate this prefilled hint after checking the chosen season's IDs.
+        if (row.Key.StartsWith("D:", StringComparison.Ordinal) && media.Kind == Kind.Season &&
+            imdb is not null && imdb == row.ImdbId && show?.Imdb is { } seriesId &&
+            show.Seasons.Single(s => s.Season.Id == media.Id).Episodes.Any(e => e.Episode == 1 && e.Imdb == imdb))
+            imdb = seriesId;
         if (row.Key.StartsWith("I:", StringComparison.Ordinal) && imdb != row.ImdbId ||
             row.Key.StartsWith("D:", StringComparison.Ordinal) && db != row.DoubanId)
             throw new WatchFailure("不能更换待匹配行的来源编号。");
@@ -289,7 +295,8 @@ internal sealed class WatchResolver(IWatchSession client, WatchSnapshot snapshot
         {
             i = await client.DetailAsync(RatingSite.Imdb, imdb);
             var expected = media.Kind == Kind.Season ? show?.Imdb : media.Imdb;
-            if (media.Kind == Kind.Episode && media.ShowId is int parent && catalog.Shows.TryGetValue(parent, out var series))
+            if (media.Kind == Kind.Episode && media.ShowId is int parent &&
+                (show ?? catalog.Shows.GetValueOrDefault(parent)) is { } series)
             {
                 var direct = series.Seasons.SelectMany(s => s.Episodes).FirstOrDefault(e => e.Id == media.Id);
                 expected = direct?.Imdb ?? snapshot.Trakt.GetValueOrDefault(media.Key)?.Media.Imdb;

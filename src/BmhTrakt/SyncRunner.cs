@@ -189,13 +189,14 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
             }
             var resume = await ReconcilePlaybackAsync(cloud, watched, latest, writes, trigger, live, input, now, lines, newDrafts, scores, stop);
             note += resume.Message;
-            var pending = Mappings.Read().Length;
-            if (pending > 0) note += $" {pending} 条待匹配 Trakt。";
+            var pending = Mappings.Read().Select(m => m.Item.Key).ToHashSet();
+            if (pending.Count > 0) note += $" {pending.Count} 条待匹配 Trakt。";
             foreach (var change in changes)
                 lines.TryAdd(change.Media.Key, $"{change.Media.Label} · {(change.Watched ? "已看" : $"续播 {change.Progress:0.##}%")}");
             if (latest is not null)
             {
-                foreach (var item in latest.Unmatched) lines.TryAdd(item.Key, $"{item.Display} · 等待匹配");
+                foreach (var item in latest.Unmatched.Where(i => pending.Contains(i.Key)))
+                    lines.TryAdd(item.Key, $"{item.Display} · 等待匹配");
                 foreach (var item in latest.Items) lines.TryAdd(item.Media.Key, $"{item.Media.Label} · 本机 {item.Progress:0.##}% · 无新增操作");
             }
             bool retry = resume.Retry;
@@ -447,6 +448,8 @@ internal sealed class SyncRunner(LocalStore store, IRecentSource reader, TraktCl
 
     public Task<bool> SaveMappingAsync(RecentItem item, string id, int? season, CancellationToken stop) => AccountOperationAsync(async () =>
     {
+        if (!Mappings.Read().Any(m => m.Item.Key == item.Key) ||
+            item.Season.HasValue && season.HasValue && item.Season != season) return false;
         var mapKey = "mapping:" + item.TitleKey;
         var seasonKey = "season:" + item.Key;
         var previous = store.Get(mapKey);
