@@ -9,7 +9,7 @@ BmhTrakt compares and syncs watched titles across Douban, Trakt and IMDb. Mark a
 1. Run the Windows x64 installer linked above. Setup checks for the .NET 8 Desktop Runtime. The app targets Windows 10 build 19041 or later, including Windows 11. If you have a development copy running, exit it from the tray first.
 2. Find the purple double arrows in the notification area. Right-click and choose **检查连接与登录** (connections and sign-in). Register your own Trakt application, enter `http://127.0.0.1:17381/` as its redirect URI, paste its **Client ID** into BmhTrakt and select **登录 Trakt**. [Register a Trakt application](https://developer.trakt.tv/docs/create-an-app)
 3. To sync all three libraries or rate titles on IMDb and Douban, install their local MCP servers and sign in from the same panel. For watch history alone, proceed directly to **跨平台同步**.
-4. Open **最近观看** in BaoMiHua and choose **立即同步（仅预览）** in the tray. Select **最近观看** in the tray to review each result. Under **待匹配条目**, select a title to see Trakt suggestions. Try another search term or paste a link. If the season is missing, choose a series and then a season. Enable **启用实际双向同步和评分通知** at the top of the window when ready. The first successful live scan establishes a baseline. Subsequent changes enter the sync queue.
+4. Open **最近观看** in BaoMiHua and choose **立即同步（仅预览）** in the tray. Select **最近观看** in the tray to review each result. Under **待匹配条目**, select a title to see Trakt suggestions. Try another search term or paste a link. If the season is missing, choose a series and then a season. Enable **启用实际双向同步和评分通知** at the top of the window when ready. The first live scan records current progress and checks Trakt for missing earlier episodes.
 
 Choose **删除** to dismiss a match reminder. It stays dismissed across scans and restarts. You can restore it under **已删除**. Watch history and ratings remain intact.
 
@@ -61,9 +61,12 @@ The IMDb and Douban adapters use the installed open-source clients and website i
 | --- | --- |
 | Movie or ordinary episode | At least 85% |
 | Season finale, series finale or latest aired episode of an ongoing series | At least 70% |
+| First playback observed for a show | Starting at episode 3 checks episodes 1 and 2 against Trakt and marks only missing watches. Each confirmed addition gets its own rating invitation. This follows aired regular episodes across seasons. Specials, zero progress and automatic resume imports do not trigger backfill. |
 | A later episode of the same show has started | Moving from episode 3 to 4 marks episode 3 watched. Moving directly from 3 to 6 marks episodes 3, 4 and 5 watched. This follows Trakt's regular episode order across seasons. The new episode keeps its resume progress until it reaches its own threshold or you advance again. |
 
 Double-click the tray icon or select **立即同步** to sync immediately and see the result in the tray. Turning off **启用定时同步** in settings preserves the interval and keeps manual and playback-exit sync available.
+
+An upgrade preserves existing series baselines. Use the [single-series CLI preview](docs/agent.md#单剧补记) to review and backfill a previously recorded show. Manual sync tries once to reopen a long-running windowless client. If the process still blocks startup, the report identifies its PID and leaves it running.
 
 With Trakt connected, preview shows each movie or episode's local and cloud resume positions. Manual sync waits for the library to start and keeps it open through the entire scan. Live sync keeps the farther position for unfinished titles. Episodes already in Trakt watch history are recorded as watched in BmhTrakt, clearing stale local resume data and queued pauses. Import uses the movie or show's TMDB ID and exact episode in BaoMiHua's own library, including Baidu Netdisk sources with no local recent entry. Install the BaoMiHua player skill or put `bmh-cli.exe` on PATH. BmhTrakt opens the matching stream, pauses and seeks through Windows media controls, then verifies its saved position in Recent Watching. Background imports wait for AutoBlack to cover all displays. Unavailable sources and unconfirmed writes appear in the scan details for retry.
 

@@ -89,6 +89,23 @@ var directCompletions = SyncRules.Compare([new(three, 42)], [new(four, 85), new(
 Check(directCompletions.Count == 2 && directCompletions.All(c => c.Watched && !c.Inferred),
     "an observed completion takes precedence over an inferred one");
 Check(SyncRules.Compare([new(six, 30)], [new(three, 18)], catalogs, now).All(item => !item.Watched), "rewinding infers nothing");
+var earlier = ResumeRules.Compare(null, [new(six, 2.2)], catalogs, now, []);
+Check(earlier.Select(c => c.Media.Id).SequenceEqual([1, 3, 4, 5]) && earlier.All(c => c.Inferred && c.Watched),
+    "first snapshot backfills regular episodes across seasons, leaving current progress alone");
+Check(ResumeRules.Compare(null, [new(three, 2.2), new(first, 100)], catalogs, now, [])
+    is [{ Media.Id: 1, Inferred: true }], "another finished card on the initial snapshot cannot hide an earlier episode");
+Check(ResumeRules.Compare(null, [new(three, 0)], catalogs, now, []).Count == 0 &&
+    ResumeRules.Compare([new(three, 0)], [new(three, 0.2)], catalogs, now, []) is [{ Media.Id: 1, Inferred: true }],
+    "first positive progress after a zero card backfills even below the pause threshold");
+Check(ResumeRules.Compare(null, [new(three, 2.2)], catalogs, now, new() { [three.Key] = new(2.2, 2.2) }).Count == 0 &&
+    ResumeRules.Compare(null, [new(three, 2.2)], catalogs, now, new() { [three.Key] = new(40) }).Count == 0,
+    "a verified or interrupted cloud import cannot trigger first-read backfill");
+Check(ResumeRules.Compare(null, [new(first, 12), new(movie, 99)], catalogs, now, []).Count == 0 &&
+    ResumeRules.Compare(null, [new(future, 50)], catalogs, now, []).Count == 0 &&
+    ResumeRules.Compare(null, [new(three with { Season = 0 }, 99)], catalogs, now, []).Count == 0,
+    "no inference on movies, premieres, unaired titles or specials");
+Check(ResumeRules.Compare([], [new(three, 2.2)], catalogs, now, [], new HashSet<int> { 100 })
+    is [{ Media.Id: 3, Watched: false }], "returning shows are not treated as first encounters");
 
 var (firstFailure, firstNotice, _) = new SyncIncident().Observe(SyncHealth.TransferFailure);
 var (held, skippedNotice, _) = firstFailure.Observe(SyncHealth.Unknown);
@@ -347,6 +364,7 @@ await MatchChecks.RunAsync(Check);
 await ResumeChecks.RunAsync(Check);
 await RatingSyncChecks.RunAsync(Check);
 await ManualBatchChecks.RunAsync(Check);
+await EpisodeBackfillChecks.RunAsync(Check);
 await AudienceCacheChecks.RunAsync(Check);
 ImdbVerificationChecks.Run(Check);
 await McpRatingChecks.RunAsync(Check);

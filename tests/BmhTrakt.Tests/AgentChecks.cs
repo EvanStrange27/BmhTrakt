@@ -30,6 +30,13 @@ internal static class AgentChecks
             status.Data.Value.GetProperty("pending").GetProperty("ratings").GetInt32() == 1,
             "the agent reads running process and pending counts without changing preview mode");
         var ratings = Run("ratings_list");
+        var digest = new string('1', 64);
+        check(Call("sync_backfill", new { mode = "live" }).Validate() is not null &&
+            Call("sync_backfill", new { mode = "live", key = "Episode:1" }).Validate() is not null &&
+            Call("sync_backfill", new { mode = "preview", key = "Episode:1", plan = digest }).Validate() is not null &&
+            Run("sync_backfill", new { mode = "live", key = "Episode:1", plan = digest }).Code == "preview_mode" &&
+            Run("sync_backfill", new { mode = "preview" }).Data!.Value.Number("total") == 0,
+            "only an approved series plan and a live tray can commit earlier episodes");
         check(ratings.Data!.Value.GetProperty("items")[0].GetProperty("targets")[0].GetProperty("stars").GetInt32() == 8 &&
             !JsonSerializer.Serialize(new[] { ratings, status, Run("services") }).Contains("hidden-"),
             "agent output contains actual scores without tokens, usernames or review text");

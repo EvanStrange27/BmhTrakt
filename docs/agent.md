@@ -24,6 +24,8 @@ MCP 工具名在命令前加 `bmhtrakt_`，单词之间用下划线。例如 `ra
 | `services` · `services check` | 读取上次连接和登录状态，或立即检查 Trakt、IMDb、豆瓣。 |
 | `sync --mode preview` · `sync --mode live` | 按应用当前模式执行手动同步。模式不符会拒绝。实际同步可能写入进度、观看历史和排队中的评分。 |
 | `sync last` | 获取上次手动同步的摘要和明细。 |
+| `sync backfill --mode preview` | 查看当前实际同步记录中的剧集。加 `--key KEY` 后核对该集之前的 Trakt 缺集并返回计划。 |
+| `sync backfill --mode live --key KEY --plan HASH` | 按已授权计划补记这一部剧的缺集、回读观看历史并逐集提醒评分。 |
 | `watch scan` | 从 1.5.0 起，后台只读扫描豆瓣、Trakt 和 IMDb。加 `--resolve false` 跳过额外的编号查询，仍会读取三端历史。 |
 | `watch status` | 查询扫描进度、上次读取时间、三端条数、待同步操作数、待匹配数、错误和警告。 |
 | `watch restore` | 从 1.5.3 起，核对三个登录账号并恢复对应的本地预览。不会读取观看历史列表或提交操作。 |
@@ -48,6 +50,12 @@ MCP 工具名在命令前加 `bmhtrakt_`，单词之间用下划线。例如 `ra
 | `update download` · `update apply` · `update install` | 分步下载、应用已下载的包或一次完成。均需 `--version X.Y.Z`，可附加 `--sha256 HEX`。 |
 
 `ratings list`、`matches list` 和 `sync last` 支持 `--offset 0 --limit 20`。每页允许 1 到 100 条。列表和同步报告可能含观看记录，向外分享前请检查内容。个人评分以各平台已有记录为准，查分失败时请稍后重试。评分确认和提交在应用窗口中完成。
+
+## 单剧补记
+
+从 1.6.8 起，首次读到剧集的有效播放进度会自动补齐之前缺失的已播正片。对旧版已记录的剧集，先调用 `bmhtrakt_sync_backfill` 并传入 `{"mode":"preview"}`，从返回的列表中核对剧名、季集号和当前单集的 `key`。再带上这个 `key` 预览，核对 `missing` 中每一集的编号和标题。
+
+只有用户授权补记、`status` 显示实际同步模式且计划吻合时，才可传入同一个 `key`、返回的 `plan` 和 `mode=live`。该命令只处理选中剧集的缺失观看记录，不提交评分或发送其他待发任务。返回的 `confirmed` 是在近期历史中确认的集数，`notified` 是成功提交通知的集数。遇到 `plan_changed` 或 `sync_incomplete` 时先重新预览，再检查 `ratings list`。
 
 ## 跨平台预览
 

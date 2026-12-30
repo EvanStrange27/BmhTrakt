@@ -66,7 +66,7 @@ internal static class Program
             Annotations = new ToolAnnotations
             {
                 ReadOnlyHint = c.ReadOnly, OpenWorldHint = c.Network,
-                DestructiveHint = c.Name is "sync" or "quit" or "matches_set" or "matches_delete" or "watch_dismiss" or
+                DestructiveHint = c.Name is "sync" or "sync_backfill" or "quit" or "matches_set" or "matches_delete" or "watch_dismiss" or
                     "schedule_set" or "update_apply" or "update_install",
                 IdempotentHint = c.ReadOnly
             }

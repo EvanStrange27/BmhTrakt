@@ -9,7 +9,8 @@ using System.Windows.Automation;
 
 namespace BmhTrakt;
 
-internal readonly record struct ClientSnapshot(ClientActivity Activity, IntPtr Library = default, IntPtr Player = default);
+internal readonly record struct ClientSnapshot(ClientActivity Activity, IntPtr Library = default, IntPtr Player = default,
+    int? WindowlessPid = null);
 
 internal sealed partial class RecentReader
 {
@@ -39,12 +40,18 @@ internal sealed partial class RecentReader
         if (processes.Count == 0) return new(ClientActivity.Closed);
 
         var windows = new List<IntPtr>();
-        EnumWindows((candidate, _) =>
+        bool hasWindow = false;
+        bool enumerated = EnumWindows((candidate, _) =>
         {
             GetWindowThreadProcessId(candidate, out uint owner);
-            if (processes.Contains(owner) && IsClientWindowClass(candidate)) windows.Add(candidate);
+            if (!processes.Contains(owner)) return true;
+            // Hidden windows, dialogs and other window classes also rule out a windowless process.
+            hasWindow = true;
+            if (IsClientWindowClass(candidate)) windows.Add(candidate);
             return true;
         }, IntPtr.Zero);
+        if (enumerated && !hasWindow && processes.Count == 1)
+            return new(ClientActivity.Unknown, WindowlessPid: (int)processes.Single());
         IntPtr library = default;
         IntPtr hiddenLibrary = default;
         IntPtr player = default;

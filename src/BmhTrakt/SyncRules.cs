@@ -130,11 +130,12 @@ internal static class SyncRules
     }
 
     public static IReadOnlyList<Change> Compare(IReadOnlyList<ListedItem> previous, IReadOnlyList<ListedItem> current,
-        IReadOnlyDictionary<int, ShowCatalog> catalogs, DateTimeOffset now)
+        IReadOnlyDictionary<int, ShowCatalog> catalogs, DateTimeOffset now, IReadOnlySet<int>? seenShows = null,
+        bool includeProgress = true)
     {
         var old = previous.ToDictionary(item => item.Media.Key);
         var changes = new Dictionary<string, Change>();
-        foreach (var item in current)
+        foreach (var item in includeProgress ? current : Array.Empty<ListedItem>())
         {
             var media = item.Media;
             var catalog = media.ShowId is int showId ? catalogs.GetValueOrDefault(showId) : null;
@@ -147,11 +148,19 @@ internal static class SyncRules
         var oldHeads = EpisodeHeads(previous);
         foreach (var (showId, head) in EpisodeHeads(current))
         {
-            if (head.Progress <= 0 || !oldHeads.TryGetValue(showId, out var former) ||
-                !catalogs.TryGetValue(showId, out var catalog)) continue;
-            var aired = Aired(catalog, now);
-            var start = Array.FindIndex(aired, media => media.Id == former.Media.Id);
-            var end = Array.FindIndex(aired, media => media.Id == head.Media.Id);
+            if (head.Progress <= 0 || !catalogs.TryGetValue(showId, out var catalog)) continue;
+            var aired = Aired(catalog, now).Where(e => e.ShowId == showId && e.Episode > 0 && e.Id > 0).ToArray();
+            var end = Array.FindIndex(aired, e => e.Id == head.Media.Id && e.Season == head.Media.Season &&
+                e.Episode == head.Media.Episode);
+            if (end <= 0) continue;
+            if (aired.DistinctBy(e => e.Id).Count() != aired.Length ||
+                aired.DistinctBy(e => (e.Season, e.Episode)).Count() != aired.Length) continue;
+            // On the first played card start at the first aired regular episode. An
+            // old show falling out of Recent Watching must not become new again.
+            int start = 0;
+            if (oldHeads.TryGetValue(showId, out var former) && former.Progress > 0)
+                start = Array.FindIndex(aired, media => media.Id == former.Media.Id);
+            else if (seenShows?.Contains(showId) == true) continue;
             if (start < 0 || end <= start) continue;
             foreach (var media in aired[start..end])
                 if (!changes.TryGetValue(media.Key, out var direct) || !direct.Watched)
@@ -174,8 +183,8 @@ internal static class SyncRules
         return held.Count == 0 ? current : held.Concat(current).DistinctBy(item => item.Media.Key).ToArray();
     }
 
-    private static Dictionary<int, ListedItem> EpisodeHeads(IReadOnlyList<ListedItem> items) => items
-        .Where(item => item.Media.ShowId.HasValue && item.Media.Season > 0)
+    internal static Dictionary<int, ListedItem> EpisodeHeads(IReadOnlyList<ListedItem> items) => items
+        .Where(item => item.Media is { Kind: Kind.Episode, ShowId: > 0, Season: > 0, Episode: > 0 })
         .GroupBy(item => item.Media.ShowId!.Value).ToDictionary(group => group.Key, group => group.First());
 
     private static Media[] Aired(ShowCatalog catalog, DateTimeOffset now) => catalog.Episodes

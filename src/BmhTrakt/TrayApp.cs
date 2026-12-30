@@ -51,8 +51,16 @@ internal sealed partial class TrayApp : Application
         if (args is [var probe, var path] && probe is "--probe" or "--probe-recovery" or "--probe-manual")
         {
             var foreground = ForegroundWindow();
-            var sample = new RecentReader(() => null).Read(probe == "--probe-manual" ? ScanTrigger.Manual : ScanTrigger.Scheduled, CancellationToken.None,
-                backgroundOnly: probe == "--probe");
+            var reader = new RecentReader(() => null);
+            var manual = probe == "--probe-manual";
+            ReadResult sample;
+            try
+            {
+                using var temporary = manual ? reader.BeginManualScan(CancellationToken.None) : null;
+                sample = reader.Read(manual ? ScanTrigger.Manual : ScanTrigger.Scheduled, CancellationToken.None,
+                    backgroundOnly: probe == "--probe");
+            }
+            catch (Exception error) when (manual) { sample = new(false, error.Message, []); }
             File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new
             {
                 sample.Success, sample.Message, count = sample.Items.Count,

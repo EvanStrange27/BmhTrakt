@@ -187,7 +187,7 @@ internal sealed partial class TraktClient
         return catalog;
     }
 
-    public async Task<int?> DeliverAsync(SyncJob job, CancellationToken stop, Func<bool>? canRate = null)
+    public async Task<int?> DeliverAsync(SyncJob job, CancellationToken stop, Func<bool>? canSend = null)
     {
         var media = job.Media;
         var ids = new { trakt = media.Id };
@@ -195,7 +195,11 @@ internal sealed partial class TraktClient
         if (job.Action == "watch")
         {
             var past = await AuthedAsync($"sync/history/{media.Plural}/{media.Id}?limit=1", HttpMethod.Get, null, stop);
-            if (past.Items().Any()) return null;
+            if (past.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("无法确认 Trakt 已看记录，暂缓提交。");
+            if (past.GetArrayLength() != 0) return null;
+            stop.ThrowIfCancellationRequested();
+            if (canSend?.Invoke() == false) throw new InvalidOperationException("同步设置已变更，暂缓提交。");
             var payload = new Dictionary<string, object> { [media.Plural] = new[] { new { ids, watched_at = At() } } };
             var result = await AuthedAsync("sync/history", HttpMethod.Post, payload, stop);
             if (result.Prop("added").Number(media.Plural) is not > 0)
@@ -207,7 +211,7 @@ internal sealed partial class TraktClient
             var scores = await ReadPersonalScoresAsync(media.Kind, media.Plural, stop);
             if (scores.TryGetValue(media.Key, out int recorded)) return recorded;
             stop.ThrowIfCancellationRequested();
-            if (canRate?.Invoke() == false)
+            if (canSend?.Invoke() == false)
                 throw new InvalidOperationException("评分或同步设置已变更，请重新核对。");
             var payload = new Dictionary<string, object> { [media.Plural] = new[] { new { ids, rating = (int)job.Value, rated_at = At() } } };
             var result = await AuthedAsync("sync/ratings", HttpMethod.Post, payload, stop);

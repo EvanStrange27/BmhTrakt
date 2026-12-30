@@ -34,14 +34,16 @@ internal static class ResumeRules
 
     // A program-opened episode may move to the front before the seek is even saved.
     // Align that show's comparison head without hiding genuine changes in other shows.
-    public static IReadOnlyList<Change> Compare(IReadOnlyList<ListedItem> prior, IReadOnlyList<ListedItem> current,
-        Dictionary<int, ShowCatalog> shows, DateTimeOffset at, Dictionary<string, ResumeWrite> writes)
+    public static IReadOnlyList<Change> Compare(IReadOnlyList<ListedItem>? prior, IReadOnlyList<ListedItem> current,
+        Dictionary<int, ShowCatalog> shows, DateTimeOffset at, Dictionary<string, ResumeWrite> writes,
+        IReadOnlySet<int>? seenShows = null)
     {
         var owned = current.Where(item => OwnsProgress(item, writes)).ToArray();
-        var heads = current.Where(i => i.Media.ShowId.HasValue && i.Media.Season > 0)
-            .DistinctBy(i => i.Media.ShowId).Where(owned.Contains);
-        var comparison = heads.Concat(prior).DistinctBy(item => item.Media.Key).ToArray();
-        return SyncRules.Compare(comparison, current, shows, at)
+        var heads = SyncRules.EpisodeHeads(current).Values.Where(owned.Contains);
+        var comparison = heads.Concat(prior ?? []).DistinctBy(item => item.Media.Key).ToArray();
+        // The first snapshot still only establishes current progress. Earlier
+        // episodes can be inferred even when the whole account has no baseline.
+        return SyncRules.Compare(comparison, current, shows, at, seenShows, includeProgress: prior is not null)
             .Where(change => !owned.Any(i => i.Media.Key == change.Media.Key)).ToArray();
     }
 

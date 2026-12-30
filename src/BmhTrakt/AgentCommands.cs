@@ -71,6 +71,11 @@ internal sealed partial class TrayApp
                     if (CannotExit) return Busy();
                     agentExiting = true;
                     return Reply.Success(new { pid = Environment.ProcessId }, "quitting");
+                case "sync_backfill":
+                    if (runner.IsBusy || watch.Busy || authorizing || checking) return Busy();
+                    if (request.Text("mode") == "live" && !runner.Live)
+                        return Reply.Error("preview_mode", "请先在应用内启用实际同步。");
+                    return await BackfillAsync(request);
                 case "sync":
                     if (runner.IsBusy) return Busy();
                     if (request.Text("mode") != (runner.Live ? "live" : "preview"))
@@ -179,6 +184,24 @@ internal sealed partial class TrayApp
     }
 
     private static Reply Busy() => Reply.Error("busy", "请等待当前操作完成，重启或退出前请先关闭应用窗口。");
+
+    private async Task<Reply> BackfillAsync(Request request)
+    {
+        if (request.Text("key") is not string key)
+            return Page(request, runner.BackfillHeads().Select(i => new { i.Media.Key, title = i.Media.Label, i.Progress }));
+        if (!trakt.IsAuthorized) return Reply.Error("authorization_required", "请先登录 Trakt。");
+        var result = await runner.BackfillAsync(key, request.Text("plan"), exit.Token);
+        if (result is null) return Reply.Error("plan_changed", "当前进度或缺集有变，请重新预览。");
+        var reply = Reply.Success(new
+        {
+            key, result.Title, result.Plan,
+            missing = result.Missing.Select(m => new { m.Key, title = m.Label, m.Season, m.Episode }),
+            result.Confirmed, result.Notified, result.Message
+        });
+        return result.Confirmed is int count && count != result.Missing.Length
+            ? reply with { Ok = false, Code = "sync_incomplete", Message = "部分集数尚未在 Trakt 确认，请重新核对。" }
+            : reply;
+    }
 
     private async Task<Reply> WatchMatchAsync(Request request)
     {

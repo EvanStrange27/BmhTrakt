@@ -17,7 +17,9 @@ internal static class ResumeChecks
                 var path = Path.Combine(directory, "state.sqlite");
                 var card = new RecentItem("Title", 2020, episode ? 1 : null, episode ? 2 : null, local ?? 0);
                 var source = new Source(card, local.HasValue);
-                using var api = new Api(episode);
+                // Keep these position-only scenarios independent of first-read
+                // backfill: the preceding episode is already in older history.
+                using var api = new Api(episode) { OlderHistory = episode && local.HasValue };
                 using var http = new HttpClient(api);
                 using (var store = new LocalStore(path))
                 {
@@ -26,8 +28,9 @@ internal static class ResumeChecks
                     store.SetJson("title:" + card.TitleKey, new Media(episode ? Kind.Episode : Kind.Movie, 10, "Title", 2020));
                     var runner = new SyncRunner(store, source, new(store, http));
                     var preview = await runner.RunAsync(ScanTrigger.Manual, default);
-                    check(preview?.ResumeLines?.Count == 1 && source.Writes == 0 && api.Uploads == 0,
-                        "preview compares positions without writing either service");
+                    check(preview?.ResumeLines?.Count == (api.OlderHistory ? 2 : 1) &&
+                        (!api.OlderHistory || preview.ResumeLines.Any(line => line.Contains("第 1 集 · Trakt 已看完"))) &&
+                        source.Writes == 0 && api.Uploads == 0, "preview reports old history without writing either service");
                     runner.Live = true;
                     if (local == 12)
                     {
@@ -108,6 +111,7 @@ internal static class ResumeChecks
     private sealed class Api(bool episode) : HttpMessageHandler
     {
         public bool PreviousWatched;
+        public bool OlderHistory;
         public bool Watched;
         public double Progress { get; private set; } = 60;
         public int Uploads { get; private set; }
@@ -130,7 +134,8 @@ internal static class ResumeChecks
                 case "/sync/history/episodes":
                     var at = DateTimeOffset.UtcNow.AddHours(-1);
                     body = Watched ? new[] { new { episode = ep, show = title, watched_at = at } } :
-                        PreviousWatched ? new[] { new { episode = previous, show = title, watched_at = at } } : Array.Empty<object>();
+                        PreviousWatched || OlderHistory ? new[] { new { episode = previous, show = title,
+                            watched_at = PreviousWatched ? at : at.AddDays(-30) } } : Array.Empty<object>();
                     break;
                 case "/sync/history/movies":
                 case "/sync/ratings/movies":

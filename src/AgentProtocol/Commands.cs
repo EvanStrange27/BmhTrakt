@@ -51,6 +51,9 @@ internal sealed record Command(string Name, string Description, bool ReadOnly, b
         new("sync", "按当前模式立即同步。live 可能写入观看进度、历史和待发评分，仅在用户要求实际同步时使用", false, true,
             new Argument("mode", "必须与 status 返回的当前模式一致，不切换设置", Choices: ["preview", "live"])),
         new("sync_last", "读取最近一次手动同步报告", true, false, Limit, Offset),
+        new("sync_backfill", "补记旧版已读取的剧集。preview 列出当前单集，指定 key 后查询 Trakt 缺集。live 仅按授权的单剧计划补记并提醒评分",
+            false, true, new Argument("mode", "先预览，获得授权后才能写入", Choices: ["preview", "live"]),
+            new Argument("key", "预览返回的当前单集 key", false), Plan with { Required = false }, Limit, Offset),
         new("services", "读取三个服务上次的连接及登录状态，不返回凭据", true, false),
         new("services_check", "立即检查 Trakt、IMDb 和豆瓣连接及登录状态，不打开登录窗口", false, true),
         new("watch_status", "查看跨平台同步的进度、三端计数和差异摘要，不返回片名或账号", true, false),
@@ -123,6 +126,9 @@ internal sealed record Request(string Command, Dictionary<string, JsonElement> A
             if (Arguments.TryGetValue(arg.Name, out var value) ? !arg.Accepts(value) : arg.Required)
                 return $"参数 {arg.Name} 无效或缺失。用法 {spec.Usage}";
         if (Command == "schedule_set" && Arguments.Count == 0) return "请指定 enabled 或 minutes。";
+        if (Command == "sync_backfill" && (Text("mode") == "live"
+            ? Text("key") is null || Text("plan") is null : Text("plan") is not null))
+            return "补记前请用 preview 查询。live 必须提供当前单集 key 和核对过的 plan。";
         if (Arguments.ContainsKey("show") && (Arguments.ContainsKey("query") || Text("target") is not (null or "trakt")))
             return "show 仅用于选择 Trakt 剧集，不能同时指定 query。";
         if (Command == "open" && (Text("view") == "rating") != Arguments.ContainsKey("key"))

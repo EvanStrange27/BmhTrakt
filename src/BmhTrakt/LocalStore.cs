@@ -182,12 +182,12 @@ internal sealed class LocalStore : IDisposable
                     INSERT OR REPLACE INTO account_archive SELECT $old,'drafts',key,payload FROM drafts;
                     INSERT OR REPLACE INTO account_archive SELECT $old,'finishes',key,NULL FROM finishes;
                     INSERT OR REPLACE INTO account_archive SELECT $old,'settings',key,value FROM settings
-                        WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan',
+                        WHERE key IN ('baseline','preview_baseline','seen_shows','preview_seen_shows','unprocessed','resume_writes','last_manual_scan',
                             'cloud_watched_episodes','cloud_watched_movies','cloud_personal_ratings','rating_history');
                     DELETE FROM outbox;
                     DELETE FROM drafts;
                     DELETE FROM finishes;
-                    DELETE FROM settings WHERE key IN ('baseline','preview_baseline','unprocessed','resume_writes','last_manual_scan',
+                    DELETE FROM settings WHERE key IN ('baseline','preview_baseline','seen_shows','preview_seen_shows','unprocessed','resume_writes','last_manual_scan',
                         'cloud_watched_episodes','cloud_watched_movies','cloud_personal_ratings','rating_history');
                     INSERT INTO outbox SELECT key,payload FROM account_archive WHERE account=$new AND source='outbox';
                     INSERT INTO drafts SELECT key,payload FROM account_archive WHERE account=$new AND source='drafts';
@@ -204,13 +204,15 @@ internal sealed class LocalStore : IDisposable
     }
 
     public IReadOnlyList<Media> SaveRound(IReadOnlyList<ListedItem>? snapshot, IReadOnlyList<Change> changes, DateTimeOffset now,
-        IReadOnlyList<ObservedRound>? remaining = null, IReadOnlyDictionary<string, int>? scores = null)
+        IReadOnlyList<ObservedRound>? remaining = null, IReadOnlyDictionary<string, int>? scores = null,
+        IReadOnlySet<int>? seenShows = null)
     {
         var addedDrafts = new List<Media>();
         lock (gate)
         {
             using var tx = db.BeginTransaction();
             if (snapshot is not null) SetSetting("baseline", JsonSerializer.Serialize(snapshot), tx);
+            if (seenShows is not null) SetSetting("seen_shows", JsonSerializer.Serialize(seenShows), tx);
             if (remaining is not null) SetSetting("unprocessed", JsonSerializer.Serialize(remaining), tx);
             foreach (var change in changes)
             {

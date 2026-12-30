@@ -8,6 +8,7 @@ internal static class ManualBatchChecks
 {
     public static async Task RunAsync(Action<bool, string> check)
     {
+        CheckStartup(check);
         var folder = Directory.CreateTempSubdirectory();
         try
         {
@@ -57,6 +58,41 @@ internal static class ManualBatchChecks
                 "last manual item results survive restarting");
         }
         finally { folder.Delete(true); }
+    }
+
+    private static void CheckStartup(Action<bool, string> check)
+    {
+        var closed = new ClientSnapshot(ClientActivity.Closed);
+        var unknown = new ClientSnapshot(ClientActivity.Unknown);
+        var windowless = unknown with { WindowlessPid = 101 };
+        var delay = TimeSpan.FromSeconds(3);
+        var startup = new RecentReader.ManualStartup(null);
+        check(!startup.ShouldLaunch(windowless, default, false) && !startup.ShouldLaunch(windowless, delay, false) &&
+            !startup.ShouldLaunch(unknown, delay, false), "a new or unidentified client gets time to initialize");
+        check(startup.ShouldLaunch(closed, delay, false) && !startup.ShouldLaunch(closed, delay * 2, false),
+            "a client exiting during preparation permits one cold start");
+
+        startup = new RecentReader.ManualStartup(101);
+        check(!startup.ShouldLaunch(windowless, default, false) &&
+            !startup.ShouldLaunch(unknown, delay, false) &&
+            !startup.ShouldLaunch(windowless with { WindowlessPid = 102 }, delay * 2, false) &&
+            !startup.ShouldLaunch(new(ClientActivity.Library, 1), delay * 3, false) &&
+            !startup.ShouldLaunch(new(ClientActivity.Playing, Player: 2), delay * 4, false),
+            "windows, ambiguous observations and replacement processes prevent reactivation");
+        check(!startup.ShouldLaunch(windowless, delay * 5, false) && startup.ShouldLaunch(windowless, delay * 6, false) &&
+            !startup.ShouldLaunch(windowless, delay * 7, true) && !startup.ShouldLaunch(windowless, delay * 8, false),
+            "only a persistent old windowless process triggers one activation with time for handoff");
+        string? failure = null;
+        try { startup.ShouldLaunch(windowless, delay * 9, false); }
+        catch (InvalidOperationException error) { failure = error.Message; }
+        check(failure?.Contains("101") == true && failure.Contains("退出"),
+            "an unsuccessful activation identifies the blocking PID before the general timeout");
+
+        startup = new RecentReader.ManualStartup(101);
+        check(!startup.ShouldLaunch(windowless, default, false) && startup.ShouldLaunch(windowless, delay, false) &&
+            !startup.ShouldLaunch(closed, delay * 2, true) && startup.ShouldLaunch(closed, delay * 3, false) &&
+            !startup.ShouldLaunch(closed, delay * 4, false),
+            "if both processes exit during handoff the same click can cold start once");
     }
 
     private static RecentItem Card(int id, double progress) => new($"Film {id}", 2020, null, null, progress);

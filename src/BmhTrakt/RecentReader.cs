@@ -26,11 +26,14 @@ internal interface IRecentSource
 internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecentSource
 {
     private const string ProcessName = "BaoMiHua";
+    private static readonly TimeSpan StartupTimeout = TimeSpan.FromMinutes(2);
     private static readonly PropertyCondition Bars = new(AutomationElement.AutomationIdProperty, "progressBar");
     private static readonly PropertyCondition Grid = new(AutomationElement.AutomationIdProperty, "ImageGridView");
 
     private sealed class TemporaryClient(Process process, uint? input) : IDisposable
     {
+        public bool Running => !process.HasExited;
+
         public void Dispose()
         {
             try { CloseLaunched(process, ScanTrigger.Manual, input); }
@@ -38,28 +41,63 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
         }
     }
 
+    // A single-instance launch can wake the old client, exit, or outlive the old process.
+    // Only the process returned by our own launch may be closed after the scan.
+    internal sealed class ManualStartup(int? existingWindowlessPid)
+    {
+        private TimeSpan? aloneSince;
+        private bool activationTried, coldStarted;
+
+        public bool ShouldLaunch(ClientSnapshot client, TimeSpan elapsed, bool launchRunning)
+        {
+            if (coldStarted) return false;
+            if (!launchRunning && client.Activity == ClientActivity.Closed)
+            {
+                coldStarted = true;
+                return true;
+            }
+            if (launchRunning || client.Activity != ClientActivity.Unknown ||
+                existingWindowlessPid is null || client.WindowlessPid != existingWindowlessPid)
+            {
+                aloneSince = null;
+                return false;
+            }
+            aloneSince ??= elapsed;
+            if (elapsed - aloneSince < TimeSpan.FromSeconds(3)) return false;
+            if (activationTried)
+                throw new InvalidOperationException($"爆米花后台进程（PID {existingWindowlessPid}）仍在运行，重新打开后没有窗口。请完全退出爆米花后重试。");
+            activationTried = true;
+            aloneSince = null;
+            return true;
+        }
+    }
+
+    private static int? ExistingWindowlessProcess(ClientSnapshot client)
+    {
+        if (client.WindowlessPid is not int pid) return null;
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            // Leave a client still within its normal startup window alone.
+            return DateTime.UtcNow - process.StartTime.ToUniversalTime() >= StartupTimeout ? pid : null;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        { return null; }
+    }
+
     public IDisposable? BeginManualScan(CancellationToken stop)
     {
         if (!DesktopAvailable()) return null;
-        var client = InspectClient();
+        var startup = new ManualStartup(ExistingWindowlessProcess(InspectClient()));
         TemporaryClient? temporary = null;
         try
         {
-            if (client.Activity == ClientActivity.Closed)
-            {
-                var exe = FindExecutable() ?? throw new InvalidOperationException("找不到爆米花客户端。");
-                var input = LastInput();
-                var process = Process.Start(new ProcessStartInfo(exe)
-                    { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(exe)!, WindowStyle = ProcessWindowStyle.Hidden })
-                    ?? throw new InvalidOperationException("未能启动爆米花。");
-                temporary = new(process, input);
-            }
             var elapsed = Stopwatch.StartNew();
             while (true)
             {
                 stop.ThrowIfCancellationRequested();
                 if (!DesktopAvailable()) throw new InvalidOperationException("桌面已锁定。");
-                client = InspectClient();
+                var client = InspectClient();
                 if (client.Activity == ClientActivity.Playing) return temporary;
                 if (client.Activity == ClientActivity.Library)
                 {
@@ -71,8 +109,19 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
                     }
                     catch (Exception e) when (e is ElementNotAvailableException or InvalidOperationException or COMException) { }
                 }
-                if (elapsed.Elapsed >= TimeSpan.FromMinutes(2))
+                if (elapsed.Elapsed >= StartupTimeout)
                     throw new TimeoutException("已等待两分钟，爆米花仍未提供可读取的媒体库窗口。");
+                if (startup.ShouldLaunch(client, elapsed.Elapsed, temporary?.Running == true))
+                {
+                    temporary?.Dispose();
+                    temporary = null;
+                    var exe = FindExecutable() ?? throw new InvalidOperationException("找不到爆米花。请在设置中填写客户端路径。");
+                    var input = LastInput();
+                    var process = Process.Start(new ProcessStartInfo(exe)
+                        { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(exe)!, WindowStyle = ProcessWindowStyle.Hidden })
+                        ?? throw new InvalidOperationException("未能启动爆米花。");
+                    temporary = new(process, input);
+                }
                 StopWait(stop, 250);
             }
         }
@@ -345,14 +394,7 @@ internal sealed partial class RecentReader(Func<string?> configuredExe) : IRecen
     {
         var configured = configuredExe();
         if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured)) return configured;
-        foreach (var process in Process.GetProcessesByName(ProcessName))
-        {
-            using (process)
-            {
-                try { if (process.MainModule?.FileName is { } path) return path; }
-                catch (System.ComponentModel.Win32Exception) { }
-            }
-        }
+        // A windowless process with the same name is not a trusted source for a launch path.
         const string uninstall = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
         foreach (var root in new[] { Registry.CurrentUser, Registry.LocalMachine })
         {
